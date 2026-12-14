@@ -4254,7 +4254,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 continue;
             }
             let zone_tol = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
-            let mut which_face = classify_param_on_faces(
+            let which_face = classify_param_on_faces(
                 k,
                 brep,
                 face_uv,
@@ -4264,25 +4264,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 new_face,
                 &new_domain,
             )?;
-            // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
-            // the imprinted vertices at its ends are on (`final_vertices_child`).
-            if which_face == 0 && self.ed_ref(ed)?.proto_edge().is_some() {
-                let ends = [
-                    self.edge_def_start_proto_vertex(ed)?,
-                    self.edge_def_end_proto_vertex(ed)?,
-                ];
-                if let [Some(start), Some(end)] =
-                    ends.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
-                {
-                    let ends = [start.vertex_definitions(), end.vertex_definitions()];
-                    which_face =
-                        self.final_vertices_child(brep, which, &ends, old_face, new_face)?;
-                }
-            }
-            if which_face == 2 && in_face == Some(old_face) {
-                self.ed_mut(ed)?
-                    .set_src_topo(which, PointClassType::Face, new_face);
-            }
+            self.assign_split_edge(brep, which, ed, old_face, new_face, which_face)?;
         }
 
         if !ambiguous.is_empty() {
@@ -4303,10 +4285,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         &new_domain,
                     )?,
                 };
-                if side == 2 {
-                    self.ed_mut(ed)?
-                        .set_src_topo(which, PointClassType::Face, new_face);
-                }
+                self.assign_split_edge(brep, which, ed, old_face, new_face, side)?;
             }
         }
 
@@ -4322,6 +4301,37 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // there, 2,154,634 of them on no face's interior, and they grew about 65 times for
         // each doubling of the strips.
         let _ = (splitting_edge, other_edge);
+        Ok(())
+    }
+
+    /// A midpoint on a split boundary needs the same endpoint decision whether
+    /// classified by the prepared batch or by the serial fallback.
+    fn assign_split_edge(
+        &mut self,
+        brep: &impl ProtoBrep<O>,
+        which: i32,
+        ed: EdgeDefId,
+        old_face: O,
+        new_face: O,
+        mut which_face: i32,
+    ) -> Result<()> {
+        // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
+        // the imprinted vertices at its ends are on (`final_vertices_child`).
+        if which_face == 0 && self.ed_ref(ed)?.proto_edge().is_some() {
+            let ends = [
+                self.edge_def_start_proto_vertex(ed)?,
+                self.edge_def_end_proto_vertex(ed)?,
+            ];
+            if let [Some(start), Some(end)] = ends.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
+            {
+                let ends = [start.vertex_definitions(), end.vertex_definitions()];
+                which_face = self.final_vertices_child(brep, which, &ends, old_face, new_face)?;
+            }
+        }
+        if which_face == 2 {
+            self.ed_mut(ed)?
+                .set_src_topo(which, PointClassType::Face, new_face);
+        }
         Ok(())
     }
 
