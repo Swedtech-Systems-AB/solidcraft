@@ -298,6 +298,17 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         uv: Point2,
         source_tolerance: f64,
     ) -> Result<PointClassType>;
+    /// Optional read-only batch for ambiguous points on the two split faces.
+    /// Return None to use serial classification with mutable trim preparation.
+    fn prepared_split_points(
+        &self,
+        _k: &Kernel,
+        _faces: [O; 2],
+        _uvs: &[Point2],
+        _tolerance: f64,
+    ) -> Result<Option<Vec<i32>>> {
+        Ok(None)
+    }
     /// `SmFace::SetUVDomain`.
     fn set_face_uv_domain(&mut self, face: O, domain: Extent2d) -> Option<()>;
     /// `SmFace::GetSurface`: the handle of the face's surface (`Some(None)` for none).
@@ -4305,6 +4316,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
 
         // move EdgeDefinitions between split Child1 (pOldFace) and Child2 (pNewFace)
+        let mut ambiguous = Vec::new();
+        let batch = !crate::beside::declines(k);
         for ed in self.all_edge_definitions()? {
             if Some(ed) == calling_ed {
                 continue;
@@ -4337,6 +4350,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
             let Some(face_uv) = face_uv else { continue };
 
+            if batch
+                && old_domain.contains_point(face_uv, EFF_ZERO)
+                    == new_domain.contains_point(face_uv, EFF_ZERO)
+            {
+                ambiguous.push((ed, face_uv));
+                continue;
+            }
             let zone_tol = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
             let mut which_face = classify_param_on_faces(
                 k,
@@ -4366,6 +4386,31 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             if which_face == 2 && in_face == Some(old_face) {
                 self.ed_mut(ed)?
                     .set_src_topo(which, PointClassType::Face, new_face);
+            }
+        }
+
+        if !ambiguous.is_empty() {
+            let tolerance = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
+            let uvs: Vec<_> = ambiguous.iter().map(|&(_, uv)| uv).collect();
+            let sides = brep.prepared_split_points(k, [old_face, new_face], &uvs, tolerance)?;
+            for (i, (ed, uv)) in ambiguous.into_iter().enumerate() {
+                let side = match sides.as_ref().and_then(|v| v.get(i)) {
+                    Some(&side) => side,
+                    None => classify_param_on_faces(
+                        k,
+                        brep,
+                        uv,
+                        tolerance,
+                        old_face,
+                        &old_domain,
+                        new_face,
+                        &new_domain,
+                    )?,
+                };
+                if side == 2 {
+                    self.ed_mut(ed)?
+                        .set_src_topo(which, PointClassType::Face, new_face);
+                }
             }
         }
 

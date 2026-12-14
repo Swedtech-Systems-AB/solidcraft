@@ -75,6 +75,35 @@ use crate::kernel::Kernel;
 use crate::math::UNDEF_DOUBLE;
 use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
 
+/// Gather independent geometry checks in input order. A missing result falls
+/// back to the serial walk. Ordinary failures are reported at the entity's
+/// position in that walk, while cancellation and unported operations stop it.
+fn precompute<T: Sync, Id: Ord + Send, Value: Send>(
+    k: &Kernel,
+    work: &[T],
+    check: impl Fn(&Kernel, &T) -> (Id, Result<Value>) + Sync,
+) -> Result<BTreeMap<Id, Result<Value>>> {
+    let mut out = BTreeMap::new();
+    if work.len() < 4 {
+        return Ok(out);
+    }
+    if let Some(results) = crate::beside::work_beside(k, work.len(), |wk, i| {
+        work.get(i).map(|item| check(wk, item))
+    }) {
+        for (result, counted) in results {
+            k.work_counters.add_counted(&counted);
+            let Some((id, result)) = result else { continue };
+            match result {
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                other => {
+                    out.insert(id, other);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The existing virtual curve check for owned geometry outside an edge or UV trim.
 /// A curve-bounded surface uses it for its contained 3D and UV boundary curves.
 pub(crate) fn standalone_curve_assert_valid(
