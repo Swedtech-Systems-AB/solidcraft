@@ -3561,7 +3561,7 @@ pub fn screw_sweep_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<Body> {
-    screw_sweep_faces_with(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
+    build_screw(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
 }
 
 /// [`screw_sweep_with`] with the profile curve each face comes from: entry `i` is the index
@@ -3579,6 +3579,29 @@ pub fn screw_sweep_faces_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<(Body, Vec<Option<usize>>)> {
+    let (body, walls) = build_screw(profile, origin, axis, pitch, turns, options)?;
+    let call = if options.law.is_some() {
+        "screw_sweep_radial"
+    } else {
+        "screw_sweep"
+    };
+    // The faces in the order the record lists them, which is the order a body's record reads.
+    let curves = body.with_record(call, |_, _, order| Ok(wall_curves(&order.faces, &walls)))??;
+    Ok((body, curves))
+}
+
+type ScrewWallMap = Vec<(FaceId, usize)>;
+
+// The wall map uses kernel IDs. Exporting the entire B-rep to convert them
+// to record indices is only necessary for callers asking for that map.
+fn build_screw(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    pitch: f64,
+    turns: f64,
+    options: &ScrewSweepOptions<'_>,
+) -> Result<(Body, ScrewWallMap)> {
     let ScrewSweepOptions {
         law,
         tolerance,
@@ -3638,9 +3661,7 @@ pub fn screw_sweep_faces_with(
     })?;
     let (brep, walls) = built?;
     let body = Body::new(brep);
-    // The faces in the order the record lists them, which is the order a body's record reads.
-    let curves = body.with_record(call, |_, _, order| Ok(wall_curves(&order.faces, &walls)))??;
-    Ok((body, curves))
+    Ok((body, walls))
 }
 
 /// Whether the section's curves lie in one half-plane through the axis (through `origin` along
