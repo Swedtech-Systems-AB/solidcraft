@@ -33,14 +33,14 @@ use std::f64::consts::{PI, TAU};
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::Ellipse;
 use crate::curve::line::Line;
-use crate::error::{EntityRef, Result, SolidError, ignored};
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::tol::{SmallTopoType, ZONE_TOL_3D, approx_tol_3d};
+use crate::geom::tol::{approx_tol_3d, SmallTopoType, ZONE_TOL_3D};
 use crate::kernel::Kernel;
-use crate::math::{Point2, Point3, Vec3, det};
+use crate::math::{det, Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
@@ -51,11 +51,11 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as brep_p1;
 use crate::topology::brep::p10::{
-    HEALER_VERSION, MakeTopologyOptions, TopologyEnv, make_topology_from_data,
+    make_topology_from_data, MakeTopologyOptions, TopologyEnv, HEALER_VERSION,
 };
 use crate::topology::brep_data::{
-    BrepData, DataSourceType, EdgeData, EuData, FaceData, FaceuseData, Keyed, LoopData, NO_OBJECT,
-    RegionData, ShellData, TopologyData, UNSURE, VertexData,
+    BrepData, DataSourceType, EdgeData, EuData, FaceData, FaceuseData, Keyed, LoopData, RegionData,
+    ShellData, TopologyData, VertexData, NO_OBJECT, UNSURE,
 };
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face2;
