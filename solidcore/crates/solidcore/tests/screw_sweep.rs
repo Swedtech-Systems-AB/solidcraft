@@ -2192,11 +2192,7 @@ fn build_m6_16mm_operands(k: &mut Kernel, ease_out: f64, left_hand: bool) -> (Br
         .zip(pts.iter().cycle().skip(1))
         .map(|(&a, &b)| Curve::from(create_line_segment(a, b).unwrap()))
         .collect();
-    let (axis, signed_pitch) = if left_hand {
-        (-Z, -pitch)
-    } else {
-        (Z, pitch)
-    };
+    let (axis, signed_pitch) = if left_hand { (-Z, -pitch) } else { (Z, pitch) };
     let tool = screw_sweep_with(
         k,
         &curves,
@@ -2374,8 +2370,14 @@ fn m6_external_shaft_cut_preserves_attributes_and_history() {
             }
         }
     }
-    assert!(from_shaft_edges > 0, "expected carried shaft seam/cap edges");
-    assert!(from_tool_edges > 0, "expected carried tool root/profile edges");
+    assert!(
+        from_shaft_edges > 0,
+        "expected carried shaft seam/cap edges"
+    );
+    assert!(
+        from_tool_edges > 0,
+        "expected carried tool root/profile edges"
+    );
 }
 
 #[test]
