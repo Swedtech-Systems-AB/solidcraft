@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use super::{base, class, geometry_key, seams, Cx};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result};
+use crate::geom::assert_array::AssertArray;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::{Extent2d, SS_NONE};
 use crate::geom::solution_array::SolutionType;
@@ -46,6 +47,7 @@ use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::query::face::p2::{
     face_vertices, point_classify_indexed, FaceVertexIndex, PointClassifyOptions,
 };
+use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::HealLoopHandle;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::face::p1::SeamProblem;
@@ -89,6 +91,7 @@ pub(super) struct FaceShapeReadonly {
     ok32: bool,
     ok33: bool,
     ok34: bool,
+    spline_checked_clean: bool,
 }
 
 /// Evaluates the pure `&Brep` geometric tests of [`face_shape`] (tests 27, 28, 32, 33, 34).
@@ -118,7 +121,25 @@ fn face_shape_readonly(
         ok32,
         ok33,
         ok34,
+        spline_checked_clean: false,
     })
+}
+
+/// Only offset surfaces need the owning face's solve context. For a B-spline
+/// the same full check can run on its evaluation copy beside the shape tests.
+/// Leave any warning, failure or error to the regular walk, in report order.
+fn spline_checked_clean(k: &Kernel, b: &Brep, f: FaceId, level: u8) -> bool {
+    let Some(surface) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+        return false;
+    }
+    let mut list = AssertArray::new();
+    let checked = surface.clone_for_evaluation().and_then(|copy| {
+        copy.assert_valid(k, Some(&mut list), level, geometry_key(20002, f.index()))
+    });
+    matches!(checked, Ok(true)) && list.is_empty()
 }
 
 /// Precomputes [`FaceShapeReadonly`] across dirty faces directly on `&Brep` via
@@ -127,9 +148,10 @@ pub(super) fn precompute_faces_readonly(
     k: &mut Kernel,
     b: &Brep,
     faces: &[FaceId],
-    need: bool,
-    need2: bool,
+    cx: &Cx<'_>,
 ) -> Result<BTreeMap<FaceId, Result<FaceShapeReadonly>>> {
+    let (need, need2) = (cx.rep.need(0), cx.rep.need(2));
+    let level = cx.bases().then_some(cx.rep.level);
     if !(need || need2) || faces.len() < 4 || crate::beside::declines(k) {
         return Ok(BTreeMap::new());
     }
@@ -147,10 +169,11 @@ pub(super) fn precompute_faces_readonly(
         work.push((f, domain, face_tol));
     }
     super::precompute(k, &work, |wk, &(f, domain, face_tol)| {
-        (
-            f,
-            face_shape_readonly(wk, b, f, &domain, face_tol, need, need2),
-        )
+        let mut shape = face_shape_readonly(wk, b, f, &domain, face_tol, need, need2);
+        if let (Ok(result), Some(lv)) = (&mut shape, level) {
+            result.spline_checked_clean = spline_checked_clean(wk, b, f, lv);
+        }
+        (f, shape)
     })
 }
 
@@ -337,6 +360,7 @@ pub(super) fn face(
         rtn &= faceuse(b, cx, fu)?;
     }
 
+    let spline_checked_clean = matches!(&pre, Some(Ok(shape)) if shape.spline_checked_clean);
     if geo {
         rtn &= face_shape(k, b, cx, f, &domain, has_surface, pre)?;
     }
@@ -347,7 +371,12 @@ pub(super) fn face(
     if geo || !crate::geom::check_memo::face_tolerances_clean(k, f) {
         rtn &= face_seams(k, b, cx, f)?;
     }
-    if geo && has_surface && cx.bases() {
+    if spline_checked_clean {
+        // A passing surface's final test clears the report array's last-add flag.
+        if let Some(list) = cx.rep.array.as_deref_mut() {
+            list.set_last_add(false);
+        }
+    } else if geo && has_surface && cx.bases() {
         let level = cx.rep.level;
         rtn &= seams::surface_assert_valid(
             k,
