@@ -518,7 +518,7 @@ pub fn check_brep_local(
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
     for f in face_list {
         k.check_cancelled(OP)?;
-        ok &= face::face(k, b, &mut cx, f)?;
+        ok &= face::face(k, b, &mut cx, f, None)?;
     }
     for l in loop_list {
         k.check_cancelled(OP)?;
@@ -526,7 +526,7 @@ pub fn check_brep_local(
     }
     for e in edge_list {
         k.check_cancelled(OP)?;
-        ok &= edge::edge(k, b, &mut cx, e)?;
+        ok &= edge::edge(k, b, &mut cx, e, None)?;
     }
     for v in vertex_list {
         k.check_cancelled(OP)?;
