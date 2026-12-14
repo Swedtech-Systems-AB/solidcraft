@@ -2713,10 +2713,17 @@ fn redistribute_inner_loops(
     };
     let original_outer = outer(b, face)?;
     let new_outer = outer(b, new_face)?;
+    let loops = fp2::loops(b, face, false, None)?;
+    if !loops
+        .iter()
+        .skip(1)
+        .any(|&loop_| loop_ != new_loop && loop_ != start_loop)
+    {
+        return Ok(());
+    }
     let missing_original = lu::is_missing_seam_at_vertices(k, b, original_outer)?;
     let missing_new = lu::is_missing_seam_at_vertices(k, b, new_outer)?;
     let classify_to_original = !missing_original;
-    let loops = fp2::loops(b, face, false, None)?;
 
     // Not upstream (WR-527, #1526/#1527): on a plane, or on a cone or cylinder whose outer
     // loop lifts to a disk ([`new_face_outer_box`]), the region a loop bounds lies within the
