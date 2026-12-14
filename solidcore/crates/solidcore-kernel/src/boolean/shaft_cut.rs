@@ -46,7 +46,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::procedural_sweep::{Motion, ProceduralSweep};
-use crate::surface::surface::p2::TsectCurveType;
+use crate::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as brep_p1;
@@ -1636,6 +1636,428 @@ struct BuiltCut {
     edge_origins: Vec<EdgeOrigin>,
 }
 
+/// Curve construction reads only the operands and the clipped root edges.
+/// Keep the resulting trims separate until topology is numbered in face order.
+struct MainSection {
+    u_r: f64,
+    v_cyl_lo: f64,
+    v_cyl_hi: f64,
+    points: Vec<Point3>,
+    segments: Vec<(Curve, Extent1d, Curve, Curve, f64)>,
+    root_side: Vec<(f64, usize, bool, Curve, f64, f64)>,
+    top_prof_tool_edge: Option<(EdgeId, Curve)>,
+    vid_root_lo: usize,
+    vid_root_hi: usize,
+    v_root_lo: f64,
+    v_root_hi: f64,
+    bottom: CapCrossing,
+}
+
+enum PreparedSection {
+    Main(Box<MainSection>),
+    Runout(Extent2d, Box<SurfaceIntersection>),
+}
+
+fn prepare_main(
+    k: &Kernel,
+    shaft: &ShaftInfo,
+    tool: &ToolInfo,
+    brep2: &Brep,
+    flank: &FlankFaceInfo,
+    builder: &CutBuilder,
+    kept_tool_root_edges: &BTreeMap<EdgeId, usize>,
+    root_edge_clips: &BTreeMap<EdgeId, RootClipRecord>,
+    seam_guard: f64,
+    ssi_tol: f64,
+) -> Result<Option<PreparedSection>> {
+    let zone = builder.zone;
+    let Some(f_surf) = face2::surface(brep2, flank.face)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::BSpline(net) = f_surf.kind() else {
+        return Ok(None);
+    };
+    let u_root = flank.u_root;
+    let u_r = flank.u_at_r;
+
+    // Refine `u_r` on the actual net at mid-v to machine accuracy.
+    let v_mid = 0.5 * (flank.v_lo + flank.v_hi);
+    let Some(u_r_exact) = bisect_monotone(
+        |u| Ok(shaft.r_of(net.evaluate_point(Point2::new(u, v_mid))?)),
+        0.0,
+        1.0,
+        shaft.radius,
+    )?
+    else {
+        return Ok(None);
+    };
+    if (u_r_exact - u_r).abs() > 1e-4 {
+        return Ok(None);
+    }
+    let u_r = u_r_exact;
+    let (u_kept_lo, u_kept_hi) = if u_root < u_r {
+        (u_root, u_r)
+    } else {
+        (u_r, u_root)
+    };
+
+    // 1. Extract the full exact iso-curve at `u = u_r` once.
+    let full_dom = Extent2d::from_bounds(0.0, flank.v_lo, 1.0, flank.v_hi);
+    let full_iso = net.create_iso_parametric_curve(
+        k,
+        SurfParamType::U,
+        u_r,
+        IsoCurveOptions {
+            domain: Some(full_dom),
+            uv_iso_curve: false,
+        },
+    )?;
+    let iso_crv = Curve::from(full_iso.curve);
+    let iso_ivl = iso_crv.natural_interval();
+    if (iso_ivl.min() - flank.v_lo).abs() > 1e-7 || (iso_ivl.max() - flank.v_hi).abs() > 1e-7 {
+        return Ok(None);
+    }
+
+    // Clip `iso_crv` to `[z_lo, z_hi]`.
+    let z_start = shaft.z_of(iso_crv.evaluate_point(k, flank.v_lo)?);
+    let z_end = shaft.z_of(iso_crv.evaluate_point(k, flank.v_hi)?);
+    if !(z_end > z_start) {
+        return Ok(None);
+    }
+    let crosses_bot_cyl = z_start < shaft.z_lo - zone && z_end > shaft.z_lo + zone;
+    let crosses_top_cyl = z_start < shaft.z_hi - zone && z_end > shaft.z_hi + zone;
+    let v_cyl_lo = if crosses_bot_cyl {
+        let Some(v) = bisect_monotone(
+            |v| Ok(shaft.z_of(iso_crv.evaluate_point(k, v)?)),
+            flank.v_lo,
+            flank.v_hi,
+            shaft.z_lo,
+        )?
+        else {
+            return Ok(None);
+        };
+        v
+    } else if z_start >= shaft.z_lo + zone {
+        flank.v_lo
+    } else {
+        return Ok(None);
+    };
+    let v_cyl_hi = if crosses_top_cyl {
+        let Some(v) = bisect_monotone(
+            |v| Ok(shaft.z_of(iso_crv.evaluate_point(k, v)?)),
+            flank.v_lo,
+            flank.v_hi,
+            shaft.z_hi,
+        )?
+        else {
+            return Ok(None);
+        };
+        v
+    } else if z_end <= shaft.z_hi - zone {
+        flank.v_hi
+    } else {
+        return Ok(None);
+    };
+    if !(v_cyl_hi > v_cyl_lo + 1e-6) {
+        return Ok(None);
+    }
+    // If runout exists, the main flank must end strictly below `z_hi` (joining the runout).
+    if tool.runout.is_some() && crosses_top_cyl {
+        return Ok(None);
+    }
+    // If no runout exists, both ends of the main flank must cross `z_lo` and `z_hi`.
+    if tool.runout.is_none() && (!crosses_bot_cyl || !crosses_top_cyl) {
+        return Ok(None);
+    }
+    // Also require bottom cap crossing for now (standard external thread entry).
+    if !crosses_bot_cyl {
+        return Ok(None);
+    }
+
+    // Check neither end of `iso_crv` lands directly on the shaft cylinder seam.
+    for v_check in [v_cyl_lo, v_cyl_hi] {
+        let p_check = iso_crv.evaluate_point(k, v_check)?;
+        let Some(u_check) = shaft.u_of_point(k, p_check)? else {
+            return Ok(None);
+        };
+        if (u_check - shaft.u_min).abs() <= seam_guard
+            || (shaft.u_max - u_check).abs() <= seam_guard
+        {
+            return Ok(None);
+        }
+    }
+
+    // 2. Find all cylinder seam crossings on `(v_cyl_lo, v_cyl_hi)`.
+    let n_turns = ((v_cyl_hi - v_cyl_lo) / TAU).ceil().max(1.0) as usize;
+    let samples = 32 * n_turns + 64;
+    let Some(raw_cuts) = find_seam_cuts(
+        &|v| Ok(shaft.angle_opposite_seam(iso_crv.evaluate_point(k, v)?)),
+        v_cyl_lo,
+        v_cyl_hi,
+        samples,
+    )?
+    else {
+        return Ok(None);
+    };
+    let lead = tool.axial_pitch / TAU;
+    let near_v = 2.0 * zone / det::hypot(shaft.radius, lead);
+    let mut breaks = vec![v_cyl_lo];
+    for c in raw_cuts {
+        if c - breaks.last().copied().unwrap_or(v_cyl_lo) > near_v && v_cyl_hi - c > near_v {
+            breaks.push(c);
+        }
+    }
+    breaks.push(v_cyl_hi);
+
+    let points = breaks
+        .iter()
+        .map(|&v| iso_crv.evaluate_point(k, v))
+        .collect::<Result<Vec<_>>>()?;
+    let mut segments = Vec::with_capacity(points.len().saturating_sub(1));
+    for pair in breaks.windows(2) {
+        k.check_cancelled(OP)?;
+        let &[va, vb] = pair else { return Ok(None) };
+        let Some((c3d, c_ivl, _)) = trim_curve_pair(k, &iso_crv, None, va, vb)? else {
+            return Ok(None);
+        };
+        let uv_flank = uv_line(Point2::new(u_r, va), Point2::new(u_r, vb), c_ivl)?;
+        let Some(uv_cyl) =
+            drop_single_uv(k, &shaft.cyl_surface, &shaft.cyl_dom, &c3d, c_ivl, ssi_tol)?
+        else {
+            return Ok(None);
+        };
+        let g_flank = sample_uv_gap(k, f_surf, &uv_flank, &c3d, c_ivl)?;
+        let g_cyl = sample_uv_gap(k, &shaft.cyl_surface, &uv_cyl, &c3d, c_ivl)?;
+        let e_tol = zone.max(g_flank).max(g_cyl);
+        if !e_tol.is_finite() || e_tol > zone {
+            return Ok(None);
+        }
+        segments.push((c3d, c_ivl, uv_flank, uv_cyl, e_tol));
+    }
+    // 3. Collect kept/clipped inner root-helix edges along `u = u_root` in ascending `v`,
+    //    plus the original `v = v_main_hi` profile edge if runout exists.
+    let Some(flank_eus) = single_loop_edgeuses(brep2, flank.face)? else {
+        return Ok(None);
+    };
+    let mut root_side: Vec<(f64, usize, bool, Curve, f64, f64)> = Vec::new();
+    let mut top_prof_tool_edge: Option<(EdgeId, Curve)> = None;
+    for (tool_eid, _fwd, uv_opt) in flank_eus {
+        let Some(uv) = uv_opt else {
+            return Ok(None);
+        };
+        let e_rec = brep2.edge(tool_eid)?;
+        let u0 = uv.evaluate_point(k, e_rec.interval.min())?;
+        let u1 = uv.evaluate_point(k, e_rec.interval.max())?;
+        // Profile edge at `v = v_main_hi`.
+        if (u0.y - flank.v_hi).abs() <= 1e-6 && (u1.y - flank.v_hi).abs() <= 1e-6 {
+            top_prof_tool_edge = Some((tool_eid, uv));
+            continue;
+        }
+        // Inner root edge along `u = u_root`.
+        if (u0.x - u_root).abs() <= 1e-6 && (u1.x - u_root).abs() <= 1e-6 {
+            if let Some(&kept_eid) = kept_tool_root_edges.get(&tool_eid) {
+                let (va, vb) = (u0.y, u1.y);
+                let ascending = vb > va;
+                root_side.push((va.min(vb), kept_eid, ascending, uv, va.min(vb), va.max(vb)));
+            } else if let Some(clip) = root_edge_clips.get(&tool_eid) {
+                let Some(uv_c) = trim_curve_pair(
+                    k,
+                    e_rec
+                        .curve
+                        .as_ref()
+                        .ok_or_else(|| bad("missing root curve"))?,
+                    Some(&uv),
+                    clip.kept_t0,
+                    clip.kept_t1,
+                )?
+                .and_then(|(_, _, u)| u) else {
+                    return Ok(None);
+                };
+                let p0 = uv_c.evaluate_point(k, clip.kept_t0)?;
+                let p1 = uv_c.evaluate_point(k, clip.kept_t1)?;
+                let (va, vb) = (p0.y, p1.y);
+                let ascending = vb > va;
+                root_side.push((
+                    va.min(vb),
+                    clip.new_eid,
+                    ascending,
+                    uv_c,
+                    va.min(vb),
+                    va.max(vb),
+                ));
+            }
+        }
+    }
+    if root_side.is_empty() {
+        return Ok(None);
+    }
+    root_side.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Endpoints of the kept inner root chain (`v_root_lo`, `v_root_hi` and their vertex IDs).
+    let (Some(first_root), Some(last_root)) = (root_side.first(), root_side.last()) else {
+        return Ok(None);
+    };
+    let v_root_lo = first_root.4;
+    let v_root_hi = last_root.5;
+    let first_e = builder
+        .edges
+        .get(first_root.1)
+        .ok_or_else(|| bad("root e"))?;
+    let vid_root_lo = if first_root.2 {
+        first_e.start_v
+    } else {
+        first_e.end_v
+    };
+    let last_e = builder
+        .edges
+        .get(last_root.1)
+        .ok_or_else(|| bad("root e"))?;
+    let vid_root_hi = if last_root.2 {
+        last_e.end_v
+    } else {
+        last_e.start_v
+    };
+    let (Some(p_root_lo), Some(&p_cyl_lo)) = (builder.vertex_point(vid_root_lo), points.first())
+    else {
+        return Ok(None);
+    };
+    let bot_sub_dom = Extent2d::from_bounds(
+        u_kept_lo,
+        (v_root_lo.min(v_cyl_lo) - 0.5).max(flank.v_lo),
+        u_kept_hi,
+        (v_root_lo.max(v_cyl_lo) + 0.5).min(flank.v_hi),
+    );
+    let (bot_pa, bot_pb) = if u_root < u_r {
+        (p_root_lo, p_cyl_lo)
+    } else {
+        (p_cyl_lo, p_root_lo)
+    };
+    let Some(bottom) = intersect_sweep_with_cap(
+        k,
+        f_surf,
+        &bot_sub_dom,
+        &shaft.bot.surface,
+        &shaft.bot.dom,
+        bot_pa,
+        bot_pb,
+        ssi_tol,
+        zone,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PreparedSection::Main(Box::new(MainSection {
+        u_r,
+        v_cyl_lo,
+        v_cyl_hi,
+        points,
+        segments,
+        root_side,
+        top_prof_tool_edge,
+        vid_root_lo,
+        vid_root_hi,
+        v_root_lo,
+        v_root_hi,
+        bottom,
+    }))))
+}
+
+fn prepare_sections(
+    k: &Kernel,
+    shaft: &ShaftInfo,
+    tool: &ToolInfo,
+    brep2: &Brep,
+    builder: &CutBuilder,
+    kept_tool_root_edges: &BTreeMap<EdgeId, usize>,
+    root_edge_clips: &BTreeMap<EdgeId, RootClipRecord>,
+    seam_guard: f64,
+    ssi_tol: f64,
+) -> Result<Option<(Option<f64>, Vec<PreparedSection>)>> {
+    let exit = if let Some(runout) = &tool.runout {
+        let Some(root_surf) = face2::surface(brep2, runout.root_face)? else {
+            return Ok(None);
+        };
+        let SurfaceKind::BSpline(net_root) = root_surf.kind() else {
+            return Ok(None);
+        };
+        // 1. Find exact `v_exit` where `run_root` reaches shaft radius `R`.
+        let Some(v_exit) = bisect_monotone(
+            |v| Ok(shaft.r_of(net_root.evaluate_point(Point2::new(0.5, v))?)),
+            runout.v_lo,
+            runout.v_hi,
+            shaft.radius,
+        )?
+        else {
+            return Ok(None);
+        };
+        Some(v_exit)
+    } else {
+        None
+    };
+    let main = [&tool.main_lo, &tool.main_hi];
+    let section = |wk: &Kernel, index: usize| {
+        wk.check_cancelled(OP)?;
+        if let Some(&flank) = main.get(index) {
+            return prepare_main(
+                wk,
+                shaft,
+                tool,
+                brep2,
+                flank,
+                builder,
+                kept_tool_root_edges,
+                root_edge_clips,
+                seam_guard,
+                ssi_tol,
+            );
+        }
+        let (Some(runout), Some(v_exit)) = (&tool.runout, exit) else {
+            return Ok(None);
+        };
+        let flank = if index == 2 {
+            &runout.flank_lo
+        } else {
+            &runout.flank_hi
+        };
+        let Some(surface) = face2::surface(brep2, flank.face)? else {
+            return Ok(None);
+        };
+        let domain = Extent2d::from_bounds(
+            (flank.u_root.min(flank.u_at_r) - 1e-4).max(0.0),
+            runout.v_lo,
+            (flank.u_root.max(flank.u_at_r) + 1e-4).min(1.0),
+            (v_exit + 1e-6).min(runout.v_hi),
+        );
+        let hit = ignored(surface.clone().global_surface_intersect(
+            wk,
+            &domain,
+            &shaft.cyl_surface,
+            &shaft.cyl_dom,
+            [true, true],
+            Some(ssi_tol),
+            None,
+        ))?;
+        Ok(hit.map(|ssi| PreparedSection::Runout(domain, Box::new(ssi))))
+    };
+    let count = if exit.is_some() { 4 } else { 2 };
+    let mut prepared = Vec::with_capacity(count);
+    if let Some(results) = crate::beside::work_beside(k, count, section) {
+        for (hit, work) in results {
+            k.work_counters.add_counted(&work);
+            let Some(hit) = hit? else { return Ok(None) };
+            prepared.push(hit);
+        }
+    } else {
+        for index in 0..count {
+            let Some(hit) = section(k, index)? else {
+                return Ok(None);
+            };
+            prepared.push(hit);
+        }
+    }
+    Ok(Some((exit, prepared)))
+}
+
 fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltCut>> {
     let Some(shaft) = ShaftInfo::analyze(k, brep1)? else {
         return Ok(None);
@@ -1960,158 +2382,56 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
     let u_per = shaft.u_max - shaft.u_min;
     let seam_guard = (10.0 * zone * u_per / (TAU * shaft.radius)).max(1e-7 * u_per);
 
+    let Some((exit, prepared)) = prepare_sections(
+        k,
+        &shaft,
+        &tool,
+        brep2,
+        &builder,
+        &kept_tool_root_edges,
+        &root_edge_clips,
+        seam_guard,
+        ssi_tol,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut prepared = prepared.into_iter();
     for (flank_idx, flank) in [(0_usize, &tool.main_lo), (1_usize, &tool.main_hi)] {
         k.check_cancelled(OP)?;
         let is_hi = flank_idx == 1;
         let Some(f_surf) = face2::surface(brep2, flank.face)? else {
             return Ok(None);
         };
-        let SurfaceKind::BSpline(net) = f_surf.kind() else {
+        let Some(PreparedSection::Main(section)) = prepared.next() else {
             return Ok(None);
         };
-        let cut_out_same = !flank.outward_same;
-        let u_root = flank.u_root;
-        let u_r = flank.u_at_r;
-
-        // Refine `u_r` on the actual net at mid-v to machine accuracy.
-        let v_mid = 0.5 * (flank.v_lo + flank.v_hi);
-        let Some(u_r_exact) = bisect_monotone(
-            |u| Ok(shaft.r_of(net.evaluate_point(Point2::new(u, v_mid))?)),
-            0.0,
-            1.0,
-            shaft.radius,
-        )?
-        else {
-            return Ok(None);
-        };
-        if (u_r_exact - u_r).abs() > 1e-4 {
-            return Ok(None);
-        }
-        let u_r = u_r_exact;
-        let (u_kept_lo, u_kept_hi) = if u_root < u_r {
-            (u_root, u_r)
-        } else {
-            (u_r, u_root)
-        };
-
-        // 1. Extract the full exact iso-curve at `u = u_r` once.
-        let full_dom = Extent2d::from_bounds(0.0, flank.v_lo, 1.0, flank.v_hi);
-        let full_iso = net.create_iso_parametric_curve(
-            k,
-            SurfParamType::U,
+        let MainSection {
             u_r,
-            IsoCurveOptions {
-                domain: Some(full_dom),
-                uv_iso_curve: false,
-            },
-        )?;
-        let iso_crv = Curve::from(full_iso.curve);
-        let iso_ivl = iso_crv.natural_interval();
-        if (iso_ivl.min() - flank.v_lo).abs() > 1e-7 || (iso_ivl.max() - flank.v_hi).abs() > 1e-7 {
-            return Ok(None);
-        }
-
-        // Clip `iso_crv` to `[z_lo, z_hi]`.
-        let z_start = shaft.z_of(iso_crv.evaluate_point(k, flank.v_lo)?);
-        let z_end = shaft.z_of(iso_crv.evaluate_point(k, flank.v_hi)?);
-        if !(z_end > z_start) {
-            return Ok(None);
-        }
-        let crosses_bot_cyl = z_start < shaft.z_lo - zone && z_end > shaft.z_lo + zone;
-        let crosses_top_cyl = z_start < shaft.z_hi - zone && z_end > shaft.z_hi + zone;
-        let v_cyl_lo = if crosses_bot_cyl {
-            let Some(v) = bisect_monotone(
-                |v| Ok(shaft.z_of(iso_crv.evaluate_point(k, v)?)),
-                flank.v_lo,
-                flank.v_hi,
-                shaft.z_lo,
-            )?
-            else {
-                return Ok(None);
-            };
-            v
-        } else if z_start >= shaft.z_lo + zone {
-            flank.v_lo
-        } else {
-            return Ok(None);
-        };
-        let v_cyl_hi = if crosses_top_cyl {
-            let Some(v) = bisect_monotone(
-                |v| Ok(shaft.z_of(iso_crv.evaluate_point(k, v)?)),
-                flank.v_lo,
-                flank.v_hi,
-                shaft.z_hi,
-            )?
-            else {
-                return Ok(None);
-            };
-            v
-        } else if z_end <= shaft.z_hi - zone {
-            flank.v_hi
-        } else {
-            return Ok(None);
-        };
-        if !(v_cyl_hi > v_cyl_lo + 1e-6) {
-            return Ok(None);
-        }
-        // If runout exists, the main flank must end strictly below `z_hi` (joining the runout).
-        if tool.runout.is_some() && crosses_top_cyl {
-            return Ok(None);
-        }
-        // If no runout exists, both ends of the main flank must cross `z_lo` and `z_hi`.
-        if tool.runout.is_none() && (!crosses_bot_cyl || !crosses_top_cyl) {
-            return Ok(None);
-        }
-        // Also require bottom cap crossing for now (standard external thread entry).
-        if !crosses_bot_cyl {
-            return Ok(None);
-        }
-
-        // Check neither end of `iso_crv` lands directly on the shaft cylinder seam.
-        for v_check in [v_cyl_lo, v_cyl_hi] {
-            let p_check = iso_crv.evaluate_point(k, v_check)?;
-            let Some(u_check) = shaft.u_of_point(k, p_check)? else {
-                return Ok(None);
-            };
-            if (u_check - shaft.u_min).abs() <= seam_guard
-                || (shaft.u_max - u_check).abs() <= seam_guard
-            {
-                return Ok(None);
-            }
-        }
-
-        // 2. Find all cylinder seam crossings on `(v_cyl_lo, v_cyl_hi)`.
-        let n_turns = ((v_cyl_hi - v_cyl_lo) / TAU).ceil().max(1.0) as usize;
-        let samples = 32 * n_turns + 64;
-        let Some(raw_cuts) = find_seam_cuts(
-            &|v| Ok(shaft.angle_opposite_seam(iso_crv.evaluate_point(k, v)?)),
             v_cyl_lo,
             v_cyl_hi,
-            samples,
-        )?
-        else {
-            return Ok(None);
-        };
-        let lead = tool.axial_pitch / TAU;
-        let near_v = 2.0 * zone / det::hypot(shaft.radius, lead);
-        let mut breaks = vec![v_cyl_lo];
-        for c in raw_cuts {
-            if c - breaks.last().copied().unwrap_or(v_cyl_lo) > near_v && v_cyl_hi - c > near_v {
-                breaks.push(c);
-            }
-        }
-        breaks.push(v_cyl_hi);
-
+            points,
+            segments,
+            root_side,
+            top_prof_tool_edge,
+            vid_root_lo,
+            vid_root_hi,
+            v_root_lo,
+            v_root_hi,
+            bottom,
+        } = *section;
+        let cut_out_same = !flank.outward_same;
+        let u_root = flank.u_root;
+        let (u_kept_lo, u_kept_hi) = (u_root.min(u_r), u_root.max(u_r));
         // Create outer cylinder vertices & helical edges in ascending `v`.
         let mut outer_edges: Vec<(usize, Curve)> =
-            Vec::with_capacity(breaks.len().saturating_sub(1));
-        let mut outer_verts: Vec<usize> = Vec::with_capacity(breaks.len());
-        for (bi, &vb) in breaks.iter().enumerate() {
-            let pt = iso_crv.evaluate_point(k, vb)?;
+            Vec::with_capacity(points.len().saturating_sub(1));
+        let mut outer_verts: Vec<usize> = Vec::with_capacity(points.len());
+        for (bi, &pt) in points.iter().enumerate() {
             let vkey = if bi == 0 {
                 VKey::MainFlankCapCyl(false, is_hi)
-            } else if bi + 1 == breaks.len() {
-                if crosses_top_cyl {
+            } else if bi + 1 == points.len() {
+                if tool.runout.is_none() {
                     VKey::MainFlankCapCyl(true, is_hi)
                 } else {
                     VKey::FlankJoinCyl(is_hi)
@@ -2131,31 +2451,11 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
         let outer_flank_fwd = u_root < u_r;
         let outer_cyl_fwd = opposite_fwd(cut_out_same, outer_flank_fwd, shaft.cyl_outward_same);
 
-        for seg in 0..breaks.len().saturating_sub(1) {
+        for ((c3d, c_ivl, uv_flank, uv_cyl, e_tol), pair) in
+            segments.into_iter().zip(outer_verts.windows(2))
+        {
             k.check_cancelled(OP)?;
-            let (Some(&va), Some(&vb), Some(&sv), Some(&ev)) = (
-                breaks.get(seg),
-                breaks.get(seg + 1),
-                outer_verts.get(seg),
-                outer_verts.get(seg + 1),
-            ) else {
-                return Ok(None);
-            };
-            let Some((c3d, c_ivl, _)) = trim_curve_pair(k, &iso_crv, None, va, vb)? else {
-                return Ok(None);
-            };
-            let uv_flank = uv_line(Point2::new(u_r, va), Point2::new(u_r, vb), c_ivl)?;
-            let Some(uv_cyl) =
-                drop_single_uv(k, &shaft.cyl_surface, &shaft.cyl_dom, &c3d, c_ivl, ssi_tol)?
-            else {
-                return Ok(None);
-            };
-            let g_flank = sample_uv_gap(k, f_surf, &uv_flank, &c3d, c_ivl)?;
-            let g_cyl = sample_uv_gap(k, &shaft.cyl_surface, &uv_cyl, &c3d, c_ivl)?;
-            let e_tol = zone.max(g_flank).max(g_cyl);
-            if !e_tol.is_finite() || e_tol > zone {
-                return Ok(None);
-            }
+            let &[sv, ev] = pair else { return Ok(None) };
             let Some(eid) = builder.push_edge(k, sv, ev, c3d, c_ivl, e_tol, EdgeOrigin::New)?
             else {
                 return Ok(None);
@@ -2167,131 +2467,18 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
             outer_edges.push((eid, uv_flank));
         }
 
-        // 3. Collect kept/clipped inner root-helix edges along `u = u_root` in ascending `v`,
-        //    plus the original `v = v_main_hi` profile edge if runout exists.
-        let Some(flank_eus) = single_loop_edgeuses(brep2, flank.face)? else {
-            return Ok(None);
-        };
-        let mut root_side: Vec<(f64, usize, bool, Curve, f64, f64)> = Vec::new();
-        let mut top_prof_tool_edge: Option<(EdgeId, Curve)> = None;
-        for (tool_eid, _fwd, uv_opt) in flank_eus {
-            let Some(uv) = uv_opt else {
-                return Ok(None);
-            };
-            let e_rec = brep2.edge(tool_eid)?;
-            let u0 = uv.evaluate_point(k, e_rec.interval.min())?;
-            let u1 = uv.evaluate_point(k, e_rec.interval.max())?;
-            // Profile edge at `v = v_main_hi`.
-            if (u0.y - flank.v_hi).abs() <= 1e-6 && (u1.y - flank.v_hi).abs() <= 1e-6 {
-                top_prof_tool_edge = Some((tool_eid, uv));
-                continue;
-            }
-            // Inner root edge along `u = u_root`.
-            if (u0.x - u_root).abs() <= 1e-6 && (u1.x - u_root).abs() <= 1e-6 {
-                if let Some(&kept_eid) = kept_tool_root_edges.get(&tool_eid) {
-                    let (va, vb) = (u0.y, u1.y);
-                    let ascending = vb > va;
-                    root_side.push((va.min(vb), kept_eid, ascending, uv, va.min(vb), va.max(vb)));
-                } else if let Some(clip) = root_edge_clips.get(&tool_eid) {
-                    let Some(uv_c) = trim_curve_pair(
-                        k,
-                        e_rec
-                            .curve
-                            .as_ref()
-                            .ok_or_else(|| bad("missing root curve"))?,
-                        Some(&uv),
-                        clip.kept_t0,
-                        clip.kept_t1,
-                    )?
-                    .and_then(|(_, _, u)| u) else {
-                        return Ok(None);
-                    };
-                    let p0 = uv_c.evaluate_point(k, clip.kept_t0)?;
-                    let p1 = uv_c.evaluate_point(k, clip.kept_t1)?;
-                    let (va, vb) = (p0.y, p1.y);
-                    let ascending = vb > va;
-                    root_side.push((
-                        va.min(vb),
-                        clip.new_eid,
-                        ascending,
-                        uv_c,
-                        va.min(vb),
-                        va.max(vb),
-                    ));
-                }
-            }
-        }
-        if root_side.is_empty() {
-            return Ok(None);
-        }
-        root_side.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        // Endpoints of the kept inner root chain (`v_root_lo`, `v_root_hi` and their vertex IDs).
-        let (Some(first_root), Some(last_root)) = (root_side.first(), root_side.last()) else {
-            return Ok(None);
-        };
-        let v_root_lo = first_root.4;
-        let v_root_hi = last_root.5;
-        let first_e = builder
-            .edges
-            .get(first_root.1)
-            .ok_or_else(|| bad("root e"))?;
-        let vid_root_lo = if first_root.2 {
-            first_e.start_v
-        } else {
-            first_e.end_v
-        };
-        let last_e = builder
-            .edges
-            .get(last_root.1)
-            .ok_or_else(|| bad("root e"))?;
-        let vid_root_hi = if last_root.2 {
-            last_e.end_v
-        } else {
-            last_e.start_v
-        };
-        let (Some(p_root_lo), Some(p_root_hi)) = (
-            builder.vertex_point(vid_root_lo),
-            builder.vertex_point(vid_root_hi),
-        ) else {
-            return Ok(None);
-        };
-
-        // 4. Bottom cap spiral (`z = z_lo`) between `vid_root_lo` and `outer_verts[0]`.
         let Some(&vid_cyl_lo) = outer_verts.first() else {
             return Ok(None);
         };
-        let Some(p_cyl_lo) = builder.vertex_point(vid_cyl_lo) else {
+        let Some(p_root_hi) = builder.vertex_point(vid_root_hi) else {
             return Ok(None);
         };
-        let bot_sub_dom = Extent2d::from_bounds(
-            u_kept_lo,
-            (v_root_lo.min(v_cyl_lo) - 0.5).max(flank.v_lo),
-            u_kept_hi,
-            (v_root_lo.max(v_cyl_lo) + 0.5).min(flank.v_hi),
-        );
-        // Bottom closure in flank CCW loop runs in INCREASING `u`:
-        // - if `u_root < u_r`: from `vid_root_lo` -> `vid_cyl_lo`
-        // - if `u_r < u_root`: from `vid_cyl_lo` -> `vid_root_lo`
-        let (bot_va, bot_vb, bot_pa, bot_pb) = if u_root < u_r {
-            (vid_root_lo, vid_cyl_lo, p_root_lo, p_cyl_lo)
+        let (bot_va, bot_vb) = if u_root < u_r {
+            (vid_root_lo, vid_cyl_lo)
         } else {
-            (vid_cyl_lo, vid_root_lo, p_cyl_lo, p_root_lo)
+            (vid_cyl_lo, vid_root_lo)
         };
-        let Some((bot_c3d, bot_ivl, bot_uv_flank, bot_uv_cap, bot_dev)) = intersect_sweep_with_cap(
-            k,
-            f_surf,
-            &bot_sub_dom,
-            &shaft.bot.surface,
-            &shaft.bot.dom,
-            bot_pa,
-            bot_pb,
-            ssi_tol,
-            zone,
-        )?
-        else {
-            return Ok(None);
-        };
+        let (bot_c3d, bot_ivl, bot_uv_flank, bot_uv_cap, bot_dev) = bottom;
         let Some(bot_eid) = builder.push_edge(
             k,
             bot_va,
@@ -2477,16 +2664,7 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
         };
         let root_cut_out_same = !runout.root_outward_same;
 
-        // 1. Find exact `v_exit` where `run_root` reaches shaft radius `R`.
-        let Some(v_exit) = bisect_monotone(
-            |v| Ok(shaft.r_of(net_root.evaluate_point(Point2::new(0.5, v))?)),
-            runout.v_lo,
-            runout.v_hi,
-            shaft.radius,
-        )?
-        else {
-            return Ok(None);
-        };
+        let Some(v_exit) = exit else { return Ok(None) };
         let p_exit_0 = net_root.evaluate_point(Point2::new(0.0, v_exit))?;
         let p_exit_1 = net_root.evaluate_point(Point2::new(1.0, v_exit))?;
         if (shaft.r_of(p_exit_0) - shaft.radius).abs() > 2.0 * zone
@@ -2844,42 +3022,7 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
             origin: FaceOrigin::FromB(runout.root_face, false),
         });
 
-        // The two runout flanks intersect the same unmodified cylinder. Work
-        // out their crossings independently, then consume them in flank order
-        // so topology, history and counters follow the serial construction.
         let flanks = [&runout.flank_lo, &runout.flank_hi];
-        let domain = |flank: &FlankFaceInfo| {
-            Extent2d::from_bounds(
-                (flank.u_root.min(flank.u_at_r) - 1e-4).max(0.0),
-                runout.v_lo,
-                (flank.u_root.max(flank.u_at_r) + 1e-4).min(1.0),
-                (v_exit + 1e-6).min(runout.v_hi),
-            )
-        };
-        let intersect = |wk: &Kernel, flank: &FlankFaceInfo| {
-            wk.check_cancelled(OP)?;
-            let Some(surface) = face2::surface(brep2, flank.face)? else {
-                return Ok(None);
-            };
-            ignored(surface.clone().global_surface_intersect(
-                wk,
-                &domain(flank),
-                &shaft.cyl_surface,
-                &shaft.cyl_dom,
-                [true, true],
-                Some(ssi_tol),
-                None,
-            ))
-        };
-        let mut crossings = crate::beside::work_beside(k, flanks.len(), |wk, index| {
-            let Some(&flank) = flanks.get(index) else {
-                return Ok(None);
-            };
-            intersect(wk, flank)
-        })
-        .unwrap_or_default()
-        .into_iter();
-
         for (flank_idx, rflank) in flanks.into_iter().enumerate() {
             k.check_cancelled(OP)?;
             let is_hi = flank_idx == 1;
@@ -2976,14 +3119,7 @@ fn build_cut(k: &mut Kernel, brep1: &Brep, brep2: &Brep) -> Result<Option<BuiltC
                 return Ok(None);
             };
 
-            let ssi_dom = domain(rflank);
-            let crossing = if let Some((result, counted)) = crossings.next() {
-                k.work_counters.add_counted(&counted);
-                result
-            } else {
-                intersect(k, rflank)
-            };
-            let Some(ssi) = crossing? else {
+            let Some(PreparedSection::Runout(ssi_dom, ssi)) = prepared.next() else {
                 return Ok(None);
             };
             // Collect, orient in ascending `v` on `rf_surf`, and sort seam-split pieces.

@@ -15313,6 +15313,17 @@ fn m6_external_shaft_serialized_fixtures_cut_exact() {
         .to_record()
         .unwrap()
         .0;
+        let (numbered, walls) = solidcore_ops::sweep::screw_sweep_faces_with(
+            &profile,
+            [0.0, 0.0, -1.0],
+            axis,
+            1.0,
+            turns,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(walls.len(), tool_rec.faces.len());
+        assert_eq!(numbered.to_record().unwrap().0, tool_rec);
         let (shaft, shaft_order) = Body::from_record(&shaft_rec, true).unwrap();
         let (tool, tool_order) = Body::from_record(&tool_rec, true).unwrap();
 
@@ -15338,7 +15349,10 @@ fn m6_external_shaft_serialized_fixtures_cut_exact() {
         let cut = boolean(shaft, tool, BooleanOp::Subtract).unwrap().unwrap();
         let elapsed = start.elapsed();
         let report = cut.check(CheckLevel::All).unwrap();
-        eprintln!("M6x16 runout {runout} cut {elapsed:?}, full check {:?}", start.elapsed() - elapsed);
+        eprintln!(
+            "M6x16 runout {runout} cut {elapsed:?}, full check {:?}",
+            start.elapsed() - elapsed
+        );
         assert!(
             report.is_valid(),
             "runout {runout} failed CheckLevel::All:\n{}",
