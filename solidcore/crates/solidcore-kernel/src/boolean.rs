@@ -9,5 +9,6 @@ pub mod api_brep;
 pub mod edge_history;
 pub mod merge;
 pub mod operand_tolerances;
+pub(crate) mod shaft_cut;
 pub mod topology_intersector;
 pub mod wall_strips;
