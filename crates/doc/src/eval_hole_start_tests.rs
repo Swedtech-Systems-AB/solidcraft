@@ -564,9 +564,13 @@ fn one_run_on_column_finds_the_nearest_overhang_across_bodies() {
         state.bodies.push(ModelBody::new(name.into(), body, 0));
     }
     let columns = run_on_columns(|| {
-        let (top, near) = hole_run_on(&state, &Plane::XY, 3.0, 1.0);
+        let (top, near) = hole_run_on(&state, &Plane::XY, 3.0, 1.0, &[]);
         assert!((top - 0.25).abs() < 1e-6, "top {top}");
         assert!(near.is_empty());
     });
     assert_eq!(columns, 1);
+    // A nearer body outside the cut scope must not shorten the run-on.
+    let (top, near) = hole_run_on(&state, &Plane::XY, 3.0, 1.0, &["Far".into()]);
+    assert!((top - 0.4).abs() < 1e-6, "top {top}");
+    assert!(near.is_empty());
 }
