@@ -2090,3 +2090,62 @@ fn parallel_and_serial_level2_check_agree_on_clean_and_defective_threads() {
         "parallel and serial Level2 reports diverged on defective body"
     );
 }
+
+/// Verifies that the parallel and serial (`CancelToken::after_polls(u64::MAX)`, which forces
+/// `beside::declines`) Boolean paths agree on topology, volume, Level2 validation, and work
+/// counters on M6x16 external threads across both hands and both runout settings.
+#[test]
+fn parallel_and_serial_m6_thread_boolean_agree() {
+    use solidcore::kernel::CancelToken;
+
+    for runout in [0.0, 2.0] {
+        for left_hand in [false, true] {
+            let mut k_par = Kernel::default();
+            let (_, mut cut_par) = build_m6_16mm_thread(&mut k_par, runout, left_hand);
+            let mut k_ser = Kernel::default();
+            k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+            let (_, mut cut_ser) = build_m6_16mm_thread(&mut k_ser, runout, left_hand);
+
+            assert_eq!(
+                p1::faces(&cut_par, None).unwrap().len(),
+                p1::faces(&cut_ser, None).unwrap().len()
+            );
+            assert_eq!(
+                p1::edges(&cut_par, None).unwrap().len(),
+                p1::edges(&cut_ser, None).unwrap().len()
+            );
+            assert_eq!(
+                p1::vertices(&cut_par, None).unwrap().len(),
+                p1::vertices(&cut_ser, None).unwrap().len()
+            );
+            let vol_par = volume(&k_par, &mut cut_par);
+            let vol_ser = volume(&k_ser, &mut cut_ser);
+            assert!(
+                (vol_par - vol_ser).abs() <= 1e-11,
+                "volume diverged runout={runout} lh={left_hand}: par={vol_par} ser={vol_ser}"
+            );
+            assert_eq!(
+                k_par.work_counters.face_pairs(),
+                k_ser.work_counters.face_pairs()
+            );
+            assert_eq!(
+                k_par.work_counters.face_intersections(),
+                k_ser.work_counters.face_intersections()
+            );
+            assert_eq!(
+                k_par.work_counters.split_face_classifications(),
+                k_ser.work_counters.split_face_classifications()
+            );
+            assert!(check_brep(&mut k_ser, &mut cut_ser, CheckLevel::Level2)
+                .unwrap()
+                .lines()
+                .is_empty());
+            let chk = check_brep(&mut k_par, &mut cut_par, CheckLevel::Level2).unwrap();
+            assert!(
+                chk.lines().is_empty(),
+                "Level2 failed on parallel cut runout={runout} lh={left_hand}: {:?}",
+                chk.lines()
+            );
+        }
+    }
+}

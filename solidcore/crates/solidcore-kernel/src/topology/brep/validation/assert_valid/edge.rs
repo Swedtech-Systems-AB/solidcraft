@@ -380,6 +380,20 @@ pub(super) struct EdgeCurvesPrecomputed {
     trims: BTreeMap<EdgeuseId, (bool, Option<AssertArray>)>,
 }
 
+/// Materialize the same NURBs as the serial walk before sharing the body.
+fn prepare_edge_curves(k: &Kernel, b: &mut Brep, e: EdgeId, level: u8) -> Result<()> {
+    if let Some(curve) = b.edge_mut(e)?.curve.as_mut() {
+        ensure_curve_nurb(k, curve, level)?;
+    }
+    for i in 0..b.edge(e)?.edgeuses.len() {
+        let eu = super::super::required(b.edge(e)?.edgeuses.get(i).copied())?;
+        if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
+            ensure_curve_nurb(k, trim, level)?;
+        }
+    }
+    Ok(())
+}
+
 /// Precomputes [`edge_ends`], 3D edge `curve_readonly`, and edgeuse UV trim `curve_readonly`
 /// for dirty edges directly on `&Brep` via [`crate::beside::work_beside`] without cloning the
 /// body or duplicating the edge validation pass.
@@ -390,135 +404,85 @@ pub(super) fn precompute_edges_readonly(
     level: u8,
     keep_reports: bool,
 ) -> Result<BTreeMap<EdgeId, Result<EdgeCurvesPrecomputed>>> {
-    let mut out = BTreeMap::new();
     if edges.len() < 4 || crate::beside::declines(k) {
-        return Ok(out);
+        return Ok(BTreeMap::new());
     }
     let mut prepared: Vec<EdgeId> = Vec::new();
     for &e in edges {
         if crate::geom::check_memo::edge_clean(k, e) {
             continue;
         }
-        let Ok(edgeuses) = b.edge(e).map(|r| r.edgeuses.clone()) else {
-            continue;
-        };
-        let mut ok = true;
-        if let Ok(rec) = b.edge_mut(e) {
-            if let Some(c) = rec.curve.as_mut() {
-                match ensure_curve_nurb(k, c, level) {
-                    Ok(()) => {}
-                    Err(err) if err.is_unported_or_cancelled() => return Err(err),
-                    Err(_) => ok = false,
-                }
-            }
-        }
-        if ok {
-            for &eu in &edgeuses {
-                if let Ok(rec) = b.edgeuse_mut(eu) {
-                    if let Some(c) = rec.uv_trim_curve.as_mut() {
-                        match ensure_curve_nurb(k, c, level) {
-                            Ok(()) => {}
-                            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-                            Err(_) => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if ok {
-            prepared.push(e);
+        match prepare_edge_curves(k, b, e, level) {
+            Ok(()) => prepared.push(e),
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => {} // let the serial walk diagnose this edge
         }
     }
-    if prepared.len() < 4 {
-        return Ok(out);
-    }
-    let b_ref: &Brep = b;
-    if let Some(made) = crate::beside::work_beside(k, prepared.len(), |wk, idx| {
-        let Some(&e) = prepared.get(idx) else {
-            return (
-                None,
-                Ok(EdgeCurvesPrecomputed {
-                    ends: None,
-                    edge_curve: None,
-                    trims: BTreeMap::new(),
-                }),
-            );
-        };
-        let res = (|| -> Result<EdgeCurvesPrecomputed> {
-            let rec = b_ref.edge(e)?;
-            let has_curve = rec.curve.is_some();
-            let has_any_trim = rec
-                .edgeuses
-                .iter()
-                .any(|&eu| b_ref.edgeuse(eu).is_ok_and(|r| r.uv_trim_curve.is_some()));
-            let ends = if has_curve || has_any_trim {
-                Some(edge_ends(wk, b_ref, e)?)
-            } else {
-                None
+    super::precompute(k, &prepared, |wk, &e| {
+        (e, precompute_edge(wk, b, e, level, keep_reports))
+    })
+}
+
+fn precompute_edge(
+    wk: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    level: u8,
+    keep_reports: bool,
+) -> Result<EdgeCurvesPrecomputed> {
+    let rec = b.edge(e)?;
+    let has_curve = rec.curve.is_some();
+    let has_any_trim = rec
+        .edgeuses
+        .iter()
+        .any(|&eu| b.edgeuse(eu).is_ok_and(|r| r.uv_trim_curve.is_some()));
+    let ends = if has_curve || has_any_trim {
+        Some(edge_ends(wk, b, e)?)
+    } else {
+        None
+    };
+    let edge_curve = if let Some(c) = rec.curve.as_ref() {
+        let mut arr = keep_reports.then(AssertArray::new);
+        let ok = curve_readonly(
+            wk,
+            c,
+            arr.as_mut(),
+            level,
+            geometry_key(EDGE_CURVE_SPACE, e.index()),
+            geometry_key(20004, e.index()),
+            None,
+            ends.as_ref(),
+        )?;
+        Some((ok, arr))
+    } else {
+        None
+    };
+    let mut trims = BTreeMap::new();
+    for &eu in &rec.edgeuses {
+        if let Some(c) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+            let trim_surface = match eu1::face(b, eu)? {
+                Some(f) => b.face(f)?.surface.as_ref(),
+                None => None,
             };
-            let edge_curve = if let Some(c) = rec.curve.as_ref() {
-                let mut arr = keep_reports.then(AssertArray::new);
-                let ok = curve_readonly(
-                    wk,
-                    c,
-                    arr.as_mut(),
-                    level,
-                    geometry_key(EDGE_CURVE_SPACE, e.index()),
-                    geometry_key(20004, e.index()),
-                    None,
-                    ends.as_ref(),
-                )?;
-                Some((ok, arr))
-            } else {
-                None
-            };
-            let mut trims = BTreeMap::new();
-            for &eu in &rec.edgeuses {
-                if let Some(c) = b_ref.edgeuse(eu)?.uv_trim_curve.as_ref() {
-                    let trim_surface = match eu1::face(b_ref, eu)? {
-                        Some(f) => b_ref.face(f)?.surface.as_ref(),
-                        None => None,
-                    };
-                    let mut arr = keep_reports.then(AssertArray::new);
-                    let ok = curve_readonly(
-                        wk,
-                        c,
-                        arr.as_mut(),
-                        level,
-                        super::uv_trim_reporter(eu),
-                        geometry_key(20005, eu.index()),
-                        trim_surface,
-                        ends.as_ref(),
-                    )?;
-                    trims.insert(eu, (ok, arr));
-                }
-            }
-            Ok(EdgeCurvesPrecomputed {
-                ends,
-                edge_curve,
-                trims,
-            })
-        })();
-        (Some(e), res)
-    }) {
-        for ((e_opt, res), counted) in made {
-            k.work_counters.add_counted(&counted);
-            if let Err(ref e) = res {
-                if e.is_unported_or_cancelled() {
-                    return Err(res
-                        .err()
-                        .unwrap_or_else(|| super::super::invalid("unreachable")));
-                }
-            }
-            if let Some(e) = e_opt {
-                out.insert(e, res);
-            }
+            let mut arr = keep_reports.then(AssertArray::new);
+            let ok = curve_readonly(
+                wk,
+                c,
+                arr.as_mut(),
+                level,
+                super::uv_trim_reporter(eu),
+                geometry_key(20005, eu.index()),
+                trim_surface,
+                ends.as_ref(),
+            )?;
+            trims.insert(eu, (ok, arr));
         }
     }
-    Ok(out)
+    Ok(EdgeCurvesPrecomputed {
+        ends,
+        edge_curve,
+        trims,
+    })
 }
 
 /// `SmEdge::AssertValid(SM_NO_WALK)`.

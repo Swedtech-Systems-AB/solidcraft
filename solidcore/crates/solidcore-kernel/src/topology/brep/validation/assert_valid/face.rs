@@ -130,9 +130,8 @@ pub(super) fn precompute_faces_readonly(
     need: bool,
     need2: bool,
 ) -> Result<BTreeMap<FaceId, Result<FaceShapeReadonly>>> {
-    let mut out = BTreeMap::new();
     if !(need || need2) || faces.len() < 4 || crate::beside::declines(k) {
-        return Ok(out);
+        return Ok(BTreeMap::new());
     }
     let mut work: Vec<(FaceId, Extent2d, f64)> = Vec::new();
     for &f in faces {
@@ -147,40 +146,12 @@ pub(super) fn precompute_faces_readonly(
         };
         work.push((f, domain, face_tol));
     }
-    if work.len() < 4 {
-        return Ok(out);
-    }
-    if let Some(made) = crate::beside::work_beside(k, work.len(), |wk, idx| {
-        let Some(&(f, domain, face_tol)) = work.get(idx) else {
-            return (
-                None,
-                Ok(FaceShapeReadonly {
-                    ok27: true,
-                    ok28: true,
-                    ok32: true,
-                    ok33: true,
-                    ok34: true,
-                }),
-            );
-        };
-        let res = face_shape_readonly(wk, b, f, &domain, face_tol, need, need2);
-        (Some(f), res)
-    }) {
-        for ((f_opt, res), counted) in made {
-            k.work_counters.add_counted(&counted);
-            if let Err(ref e) = res {
-                if e.is_unported_or_cancelled() {
-                    return Err(res
-                        .err()
-                        .unwrap_or_else(|| super::super::invalid("unreachable")));
-                }
-            }
-            if let Some(f) = f_opt {
-                out.insert(f, res);
-            }
-        }
-    }
-    Ok(out)
+    super::precompute(k, &work, |wk, &(f, domain, face_tol)| {
+        (
+            f,
+            face_shape_readonly(wk, b, f, &domain, face_tol, need, need2),
+        )
+    })
 }
 
 /// `SmFace::AssertValid(SM_NO_WALK)`.

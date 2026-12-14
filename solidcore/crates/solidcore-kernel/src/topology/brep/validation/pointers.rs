@@ -946,12 +946,20 @@ fn check_edges(
                     let Some(&(e, eu, owner)) = work.get(idx) else {
                         return Err(invalid("precheck edge index out of bounds"));
                     };
-                    let (good, turned_back) =
-                        match edge_geometry_readonly(wk, b_ref, e, eu, owner, false) {
-                            Ok(turned_back) => (true, turned_back),
-                            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-                            Err(_) => (false, false),
-                        };
+                    let (good, turned_back) = match edge_geometry(
+                        wk,
+                        EdgePass::Check {
+                            body: b_ref,
+                            clean: false,
+                        },
+                        e,
+                        eu,
+                        owner,
+                    ) {
+                        Ok(turned_back) => (true, turned_back),
+                        Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                        Err(_) => (false, false),
+                    };
                     Ok((e, good, turned_back))
                 },
             ) {
@@ -2880,7 +2888,18 @@ fn check_edge_geometry(
     } else {
         required(cache.mate(b, primary, false)?)?
     };
-    edge_geometry(k, b, e, eu, false, repair_ends, keys)
+    let pass = if repair_ends {
+        EdgePass::Repair {
+            body: b,
+            fix_tolerances: false,
+        }
+    } else {
+        EdgePass::Check {
+            body: b,
+            clean: crate::geom::check_memo::edge_clean(k, e),
+        }
+    };
+    edge_geometry(k, pass, e, eu, keys(EntityRef::Edge(e)))
 }
 
 /// `SmEdge::ValidateGeometry(bFixTolerances)` (CO-PORTED by unit
@@ -2904,7 +2923,38 @@ pub fn validate_geometry(
     } else {
         required(eu1::mate(b, primary)?)?
     };
-    edge_geometry(k, b, e, eu, fix_tolerances, true, keys).map(|_| ())
+    edge_geometry(
+        k,
+        EdgePass::Repair {
+            body: b,
+            fix_tolerances,
+        },
+        e,
+        eu,
+        keys(EntityRef::Edge(e)),
+    )
+    .map(|_| ())
+}
+
+/// Only repair passes have mutable access. Parallel checks borrow the original body.
+enum EdgePass<'a> {
+    Check {
+        body: &'a Brep,
+        clean: bool,
+    },
+    Repair {
+        body: &'a mut Brep,
+        fix_tolerances: bool,
+    },
+}
+
+impl EdgePass<'_> {
+    fn body(&self) -> &Brep {
+        match self {
+            Self::Check { body, .. } => body,
+            Self::Repair { body, .. } => body,
+        }
+    }
 }
 
 /// The body of `SmEdge::ValidateGeometry(bFixTolerances)` from the edge use `eu` the
@@ -2919,35 +2969,31 @@ pub fn validate_geometry(
 /// false) leaves the curve as it is and returns whether the edge curve or a UV trim has
 /// such an end, for the check to report as a warning (upstream logs `SM_ERR_WARNING` and
 /// returns success either way).
-/// Read-only path of [`edge_geometry`] when `!fix_tolerances && !repair_ends`.
-/// Operates directly on `&Brep` so both serial and parallel `check_edges` share the exact
-/// same implementation without cloning the body.
-fn edge_geometry_readonly(
+fn edge_geometry(
     k: &Kernel,
-    b: &Brep,
+    mut pass: EdgePass<'_>,
     e: EdgeId,
     eu: EdgeuseId,
     expected_owner: crate::geom::object::ObjectRef,
-    is_clean: bool,
 ) -> Result<bool> {
+    let b = pass.body();
     let vu = required(b.edgeuse(eu)?.vertexuse)?;
     let start = required(b.vertexuse(vu)?.vertex)?;
     let end = required(edge::other_vertex(b, e, Some(start))?)?;
-    // not upstream: an edge whose neighbourhood passed this check on a body before, with
-    // no report and no warning, gives the same geometry answers and has no end that turns
-    // back ([`crate::geom::check_memo`]); only its curve's owner is checked again
-    if is_clean {
-        let curve = required(b.edge(e)?.curve.as_ref())?;
-        if curve.owner() != Some(expected_owner) {
-            return Err(crate::SolidError::topology(
-                super::OP,
-                crate::error::topology::TopologyFailure::CurveNotOwnedByEdge,
-            ));
+    let mut turned_back = false;
+    match &mut pass {
+        EdgePass::Check { body, clean: false } => {
+            turned_back = ends_turned_back(k, required(body.edge(e)?.curve.as_ref())?, None)?;
         }
-        return Ok(false);
+        EdgePass::Repair { body, .. } => {
+            if reversed_needs_fix(k, required(body.edge(e)?.curve.as_ref())?, None)? {
+                fix_reversed(k, required(body.edge_mut(e)?.curve.as_mut())?)?;
+            }
+        }
+        EdgePass::Check { clean: true, .. } => {}
     }
+    let b = pass.body();
     let curve = required(b.edge(e)?.curve.as_ref())?;
-    let mut turned_back = ends_turned_back(k, curve, None)?;
     // The owner naming scheme belongs to the caller; the type and edge-owner
     // identity resolved by that caller are kept by the curve itself.
     if curve.owner() != Some(expected_owner) {
@@ -2956,118 +3002,55 @@ fn edge_geometry_readonly(
             crate::error::topology::TopologyFailure::CurveNotOwnedByEdge,
         ));
     }
+    // A clean neighbourhood still needs the caller's ownership check above.
+    if matches!(pass, EdgePass::Check { clean: true, .. }) {
+        return Ok(false);
+    }
     let ivl = b.edge(e)?.interval;
     let p0 = curve.evaluate_point(k, ivl.min())?;
     let p1 = curve.evaluate_point(k, ivl.max())?;
     for (point, v) in [(p0, start), (p1, end)] {
+        let b = pass.body();
         let dist = point.distance(b.vertex(v)?.point);
         let v_tol = b.vertex(v)?.tolerance;
-        if dist > v_tol + b.edge(e)?.tolerance {
+        let tolerance = v_tol + b.edge(e)?.tolerance;
+        if dist > tolerance {
+            if let EdgePass::Repair {
+                body,
+                fix_tolerances: true,
+            } = &mut pass
+            {
+                if dist < v_tol * 100.0 {
+                    crate::topology::vertex::set_tolerance(
+                        body,
+                        v,
+                        tol::zone_tol3d(k, dist * 2.0),
+                        true,
+                        true,
+                    )?;
+                    continue;
+                }
+            }
             return Err(crate::SolidError::topology(
                 super::OP,
                 crate::error::topology::TopologyFailure::EdgeEndOffVertex {
                     distance: dist,
-                    tolerance: v_tol + b.edge(e)?.tolerance,
+                    tolerance,
                 },
             ));
         }
     }
-    for &eu in &b.edge(e)?.edgeuses {
-        if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
-            let f = required(eu1::face(b, eu)?)?;
-            let s = required(b.face(f)?.surface.as_ref())?;
-            let domain = trim.natural_interval();
-            let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
-                k,
-                trim.clone_for_evaluation()?,
-                s.clone_for_evaluation()?,
-                None,
-                0,
-            )?;
-            let on_surface = Curve::from(on_surface);
-            if let Err(err) = curve.curve_max_distance_between(
-                k,
-                &ivl,
-                &on_surface,
-                domain.min(),
-                domain.max(),
-                51,
-                None,
-            ) {
-                if err.is_unported_or_cancelled() {
-                    return Err(err);
-                }
-            }
-            // not upstream (WR-406, #891): the turn judged on the face's surface
-            let surface = s.clone_for_evaluation()?;
-            turned_back |= ends_turned_back(k, trim, Some(&surface))?;
-        }
-    }
-    Ok(turned_back)
-}
-
-fn edge_geometry(
-    k: &Kernel,
-    b: &mut Brep,
-    e: EdgeId,
-    eu: EdgeuseId,
-    fix_tolerances: bool,
-    repair_ends: bool,
-    keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
-) -> Result<bool> {
-    if !fix_tolerances && !repair_ends {
-        return edge_geometry_readonly(
-            k,
-            b,
-            e,
-            eu,
-            keys(EntityRef::Edge(e)),
-            crate::geom::check_memo::edge_clean(k, e),
-        );
-    }
-    let vu = required(b.edgeuse(eu)?.vertexuse)?;
-    let start = required(b.vertexuse(vu)?.vertex)?;
-    let end = required(edge::other_vertex(b, e, Some(start))?)?;
-    let mut turned_back = false;
-    if !repair_ends {
-        turned_back |= ends_turned_back(k, required(b.edge(e)?.curve.as_ref())?, None)?;
-    } else if reversed_needs_fix(k, required(b.edge(e)?.curve.as_ref())?, None)? {
-        fix_reversed(k, required(b.edge_mut(e)?.curve.as_mut())?)?;
-    }
-    let curve = required(b.edge(e)?.curve.as_ref())?;
-    // The owner naming scheme belongs to the caller; the type and edge-owner
-    // identity resolved by that caller are kept by the curve itself.
-    if curve.owner() != Some(keys(EntityRef::Edge(e))) {
-        return Err(crate::SolidError::topology(
-            super::OP,
-            crate::error::topology::TopologyFailure::CurveNotOwnedByEdge,
-        ));
-    }
-    let ivl = b.edge(e)?.interval;
-    let p0 = curve.evaluate_point(k, ivl.min())?;
-    let p1 = curve.evaluate_point(k, ivl.max())?;
-    for (point, v) in [(p0, start), (p1, end)] {
-        let dist = point.distance(b.vertex(v)?.point);
-        let v_tol = b.vertex(v)?.tolerance;
-        if dist > v_tol + b.edge(e)?.tolerance {
-            if fix_tolerances && dist < v_tol * 100.0 {
-                let zone = tol::zone_tol3d(k, dist * 2.0);
-                crate::topology::vertex::set_tolerance(b, v, zone, true, true)?;
-            } else {
-                return Err(crate::SolidError::topology(
-                    super::OP,
-                    crate::error::topology::TopologyFailure::EdgeEndOffVertex {
-                        distance: dist,
-                        tolerance: v_tol + b.edge(e)?.tolerance,
-                    },
-                ));
-            }
-        }
-    }
     // Interval and UV-distance mismatches only log warnings; they do not change
     // this function's status. Retain their actual evaluations and reversal edits.
-    for eu in b.edge(e)?.edgeuses.clone() {
-        if fix_tolerances {
+    // Curve repairs never change the list of uses. Read one id at a time to
+    // avoid copying the list or holding it borrowed during a repair.
+    for i in 0..pass.body().edge(e)?.edgeuses.len() {
+        let eu = required(pass.body().edge(e)?.edgeuses.get(i).copied())?;
+        if let EdgePass::Repair {
+            body: b,
+            fix_tolerances: true,
+        } = &mut pass
+        {
             if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
                 let uv_ivl = trim.natural_interval();
                 // (statuses ignored upstream)
@@ -3079,6 +3062,7 @@ fn edge_geometry(
                 }
             }
         }
+        let b = pass.body();
         if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
             let f = required(eu1::face(b, eu)?)?;
             let s = required(b.face(f)?.surface.as_ref())?;
@@ -3105,15 +3089,17 @@ fn edge_geometry(
                 }
             }
             // not upstream (WR-406, #891): the turn judged on the face's surface
-            let surface = required(b.face(f)?.surface.as_ref())?.clone_for_evaluation()?;
-            if !repair_ends {
-                turned_back |= ends_turned_back(k, trim, Some(&surface))?;
-            } else if reversed_needs_fix(k, trim, Some(&surface))? {
-                fix_reversed_on(
-                    k,
-                    required(b.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
-                    Some(&surface),
-                )?;
+            if matches!(pass, EdgePass::Check { .. }) {
+                turned_back |= ends_turned_back(k, trim, Some(s))?;
+            } else if reversed_needs_fix(k, trim, Some(s))? {
+                let surface = s.clone_for_evaluation()?;
+                if let EdgePass::Repair { body, .. } = &mut pass {
+                    fix_reversed_on(
+                        k,
+                        required(body.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
+                        Some(&surface),
+                    )?;
+                }
             }
         }
     }
