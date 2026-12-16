@@ -62,6 +62,15 @@ must_use_candidate = "allow"
 #   Debug + PartialEq on every element type and changes no behaviour
 assert_is_empty = "allow"
 
+# The dev build (`cargo test -p solidcore-kernel`): line tables only, enough for file:line in
+# backtraces, and none for dependencies. With full debug info the kernel's test binary had a
+# 1.16 GB PDB (580 MB with line tables) and its build was slower (BUILD-SPEED.md, perf/kernel-build-5min).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # The goldens profile runs optimised (FP results are unchanged: Rust never contracts or
 # reassociates floating point; the goldens agree at opt-level 1 and 3) but keeps overflow
 # checks and debug assertions as a safety net. CI's tests use it too.
