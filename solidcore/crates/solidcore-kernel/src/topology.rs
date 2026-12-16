@@ -72,6 +72,7 @@ pub use ids::{
 
 use core::marker::PhantomData;
 use stamped::{Origin, Stamp, Stamped, WriteLog};
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use crate::curve::curve::Curve;
@@ -763,6 +764,41 @@ pub struct Brep {
     /// geometry owned under its identities ([`Brep::mark_geometry_writes`]). A copy starts
     /// without one.
     geometry_writes: Stamped<GeometryWriteLog>,
+    heal_undo: Stamped<Option<Box<HealUndo>>>,
+}
+
+/// Original records, once per id, for topology-preserving tolerance and trim repairs.
+/// Validation itself can write gap caches and curves, so begin recording before the first
+/// check, including the neighbours it visits. Use the same exact geometry copies as a full
+/// snapshot: ordinary clones lose the curve and surface owners.
+#[derive(Debug, Default)]
+struct HealUndo {
+    faces: std::collections::BTreeMap<FaceId, Face>,
+    edges: std::collections::BTreeMap<EdgeId, Edge>,
+    vertices: std::collections::BTreeMap<VertexId, Vertex>,
+    edgeuses: std::collections::BTreeMap<EdgeuseId, Edgeuse>,
+    vertexuses: std::collections::BTreeMap<VertexuseId, Vertexuse>,
+}
+
+impl HealUndo {
+    fn restore(self, b: &mut Brep) -> Result<()> {
+        for (id, value) in self.faces {
+            *b.face_mut(id)? = value;
+        }
+        for (id, value) in self.edges {
+            *b.edge_mut(id)? = value;
+        }
+        for (id, value) in self.vertices {
+            *b.vertex_mut(id)? = value;
+        }
+        for (id, value) in self.edgeuses {
+            *b.edgeuse_mut(id)? = value;
+        }
+        for (id, value) in self.vertexuses {
+            *b.vertexuse_mut(id)? = value;
+        }
+        Ok(())
+    }
 }
 
 /// [`Brep::mark_geometry_writes`]' log, if marked. Its `Debug` shows nothing of it: no
@@ -947,6 +983,7 @@ impl Brep {
             attributes: Stamped::new((*self.attributes).clone(), &origin),
             trim_cover_raises: Stamped::new((*self.trim_cover_raises).clone(), &origin),
             geometry_writes: Stamped::new(GeometryWriteLog::default(), &origin),
+            heal_undo: Stamped::new(None, &origin),
         }
     }
 }
@@ -954,7 +991,7 @@ impl Brep {
 /// The write stamps of every field of a [`Brep`] ([`Brep::write_stamps`]): equal for
 /// two readings exactly when no field was mutably accessed or replaced between them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WriteStamps([Stamp; 33]);
+pub struct WriteStamps([Stamp; 34]);
 
 impl Brep {
     /// (not upstream) The stamps of every field (see [`stamped`]). Two readings are
@@ -997,6 +1034,7 @@ impl Brep {
             attributes,
             trim_cover_raises,
             geometry_writes,
+            heal_undo,
         } = self;
         WriteStamps([
             shells.stamp(),
@@ -1032,6 +1070,7 @@ impl Brep {
             attributes.stamp(),
             trim_cover_raises.stamp(),
             geometry_writes.stamp(),
+            heal_undo.stamp(),
         ])
     }
 }
@@ -1073,6 +1112,7 @@ impl Default for Brep {
             attributes: Stamped::new(AttributeStore::default(), &origin),
             trim_cover_raises: Stamped::new(TrimCoverRaises::default(), &origin),
             geometry_writes: Stamped::new(GeometryWriteLog::default(), &origin),
+            heal_undo: Stamped::new(None, &origin),
         }
     }
 }
@@ -1530,6 +1570,35 @@ impl Brep {
         Ok(Snapshot(saved))
     }
 
+    /// Only for local tolerance and UV-trim edits and their checks. These can write
+    /// existing face, edge, vertex, edge-use and vertex-use records through the mutable
+    /// accessors. Edits that can create, delete or rewire topology use a full snapshot.
+    pub(crate) fn with_heal_rollback(
+        &mut self,
+        edit: impl FnOnce(&mut Brep) -> Result<bool>,
+    ) -> Result<bool> {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        if self.heal_undo.is_some() || !self.surface_owner_cleared.is_empty() {
+            return Err(SolidError::Unsupported {
+                operation: "topology::Brep::with_heal_rollback",
+                reason:
+                    "a local repair requires a body outside another repair or trim construction",
+            });
+        }
+        *self.heal_undo = Some(Box::default());
+        let result = catch_unwind(AssertUnwindSafe(|| edit(self)));
+        let undo = self.heal_undo.take();
+        if !matches!(result, Ok(Ok(true))) {
+            if let Some(undo) = undo {
+                undo.restore(self)?;
+            }
+        }
+        match result {
+            Ok(answer) => answer,
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+
     /// Puts back `saved`, a [`Brep::snapshot`] of the B-rep in this place taken earlier:
     /// the B-rep is again the value it was when `saved` was taken (not upstream: an
     /// operation's rollback). What the operation made in between is dropped.
@@ -1807,6 +1876,23 @@ impl Brep {
 
     /// Mutable access to the face `id`.
     pub fn face_mut(&mut self, id: FaceId) -> Result<&mut Face> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.faces.entry(id) {
+                let record = self
+                    .faces
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::face_mut", id))?;
+                let surface = record
+                    .surface
+                    .as_ref()
+                    .map(Surface::snapshot_copy)
+                    .transpose()?;
+                slot.insert(Face {
+                    surface,
+                    ..record.clone()
+                });
+            }
+        }
         self.note_face_write(id);
         self.faces
             .get_mut(id)
@@ -1822,6 +1908,23 @@ impl Brep {
 
     /// Mutable access to the edge `id`.
     pub fn edge_mut(&mut self, id: EdgeId) -> Result<&mut Edge> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.edges.entry(id) {
+                let record = self
+                    .edges
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::edge_mut", id))?;
+                let curve = record
+                    .curve
+                    .as_ref()
+                    .map(Curve::snapshot_copy)
+                    .transpose()?;
+                slot.insert(Edge {
+                    curve,
+                    ..record.clone()
+                });
+            }
+        }
         self.note_edge_write(id);
         self.edges
             .get_mut(id)
@@ -1830,6 +1933,15 @@ impl Brep {
 
     /// Mutable access to the vertex `id`.
     pub fn vertex_mut(&mut self, id: VertexId) -> Result<&mut Vertex> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.vertices.entry(id) {
+                let record = self
+                    .vertices
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::vertex_mut", id))?;
+                slot.insert(record.clone());
+            }
+        }
         self.vertices
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::vertex_mut", id))
@@ -1858,6 +1970,23 @@ impl Brep {
 
     /// Mutable access to the edge use `id`.
     pub fn edgeuse_mut(&mut self, id: EdgeuseId) -> Result<&mut Edgeuse> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.edgeuses.entry(id) {
+                let record = self
+                    .edgeuses
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::edgeuse_mut", id))?;
+                let uv_trim_curve = record
+                    .uv_trim_curve
+                    .as_ref()
+                    .map(Curve::snapshot_copy)
+                    .transpose()?;
+                slot.insert(Edgeuse {
+                    uv_trim_curve,
+                    ..record.clone()
+                });
+            }
+        }
         self.note_edgeuse_write(id);
         self.edgeuses
             .get_mut(id)
@@ -1866,6 +1995,15 @@ impl Brep {
 
     /// Mutable access to the vertex use `id`.
     pub fn vertexuse_mut(&mut self, id: VertexuseId) -> Result<&mut Vertexuse> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.vertexuses.entry(id) {
+                let record = self
+                    .vertexuses
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::vertexuse_mut", id))?;
+                slot.insert(*record);
+            }
+        }
         self.vertexuses
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::vertexuse_mut", id))
@@ -2819,6 +2957,65 @@ mod tests {
         e.edit().unwrap().add_vertex(Vec3::X).unwrap();
         assert!(!e.wrote());
         assert_eq!(b.vertices().len(), 2);
+    }
+
+    #[test]
+    fn local_heal_undo_records_only_first_writes_and_restores_rejected_edits() {
+        let mut k = crate::kernel::Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        let e = b.edge_list()[0];
+        let f = b.face_list()[0];
+        let v = b.vertex_list()[0];
+        let eu = b.edge(e).unwrap().edgeuses[0];
+        let vu = b.vertex(v).unwrap().vertexuses[0];
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        let before = value(&b);
+        let change = |b: &mut Brep| -> Result<()> {
+            b.edge_mut(e)?.tolerance = 0.125;
+            b.edge_mut(e)?.curve = None;
+            b.vertex_mut(v)?.tolerance = 0.25;
+            b.vertexuse_mut(vu)?.uv_point.x = 9.0;
+            b.edgeuse_mut(eu)?.uv_trim_curve = None;
+            b.face_mut(f)?.surface = None;
+            let undo = b.heal_undo.as_ref().unwrap();
+            assert_eq!(undo.edges.len(), 1);
+            assert_eq!(undo.vertices.len(), 1);
+            assert_eq!(undo.vertexuses.len(), 1);
+            assert_eq!(undo.edgeuses.len(), 1);
+            assert_eq!(undo.faces.len(), 1);
+            Ok(())
+        };
+        assert!(!b
+            .with_heal_rollback(|b| {
+                change(b)?;
+                Ok(false)
+            })
+            .unwrap());
+        assert_eq!(value(&b), before);
+        assert!(b
+            .with_heal_rollback(|b| {
+                change(b)?;
+                Err(SolidError::invalid_input("heal", "refused"))
+            })
+            .is_err());
+        assert_eq!(value(&b), before);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = b.with_heal_rollback(|b| {
+                change(b)?;
+                panic!("interrupted local repair")
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(value(&b), before);
+        assert!(b
+            .with_heal_rollback(|b| {
+                b.edge_mut(e)?.tolerance = 0.125;
+                Ok(true)
+            })
+            .unwrap());
+        assert_eq!(b.edge(e).unwrap().tolerance, 0.125);
+        assert!(b.heal_undo.is_none());
     }
 
     #[test]
