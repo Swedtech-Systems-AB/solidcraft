@@ -33,6 +33,7 @@ pub use assert_valid::{
     validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass, ToleranceGaps,
     ValidityScope,
 };
+pub(crate) use assert_valid::{check_local_indexed, LocalIndex};
 pub use pointers::validate_geometry;
 pub(crate) use pointers::{curve_clears, GROWTH_PAST_RATIO};
 pub use pointers::{
