@@ -1122,14 +1122,81 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
     }
     let edges = brep1::edges(b, None)?;
     let vertices = brep1::vertices(b, None)?;
-    let mut edge_widths = Vec::new();
+    let mut edge_geom: Vec<(EdgeId, f64, Option<f64>)> = Vec::with_capacity(edges.len());
+    let mut need_gap: Vec<(usize, EdgeId, f64, f64)> = Vec::new();
     for &e in &edges {
         k.check_cancelled(OP)?;
         let old = b.edge(e)?.tolerance;
-        let proved = if old.is_finite() && old > zone {
-            certified_edge_width(k, b, e, old)?
+        let needed = if old.is_finite() && old > zone {
+            geometric_needs(k, b, e, old)?.map(|(n, _)| n)
         } else {
             None
+        };
+        let slot = edge_geom.len();
+        if let Some(n) = needed {
+            need_gap.push((slot, e, old, n));
+        }
+        edge_geom.push((e, old, needed));
+    }
+    let mut gaps: Vec<Option<f64>> = vec![None; need_gap.len()];
+    if need_gap.len() >= 4 && !crate::beside::declines(k) {
+        let b_ref: &Brep = b;
+        if let Some(made) = crate::beside::work_beside(k, need_gap.len(), |wk, idx| {
+            let Some(&(_, e, old, needed)) = need_gap.get(idx) else {
+                return Ok((idx, None));
+            };
+            let g = super::heal_data::p2::certified_edge_face_gap_capped(
+                wk,
+                b_ref,
+                e,
+                old / 100.0,
+                Some(needed),
+            )?;
+            Ok((idx, g))
+        }) {
+            for (res, counted) in made {
+                k.work_counters.add_counted(&counted);
+                let (idx, g) = res?;
+                if let Some(slot) = gaps.get_mut(idx) {
+                    *slot = g;
+                }
+            }
+        } else {
+            for (idx, &(_, e, old, needed)) in need_gap.iter().enumerate() {
+                k.check_cancelled(OP)?;
+                gaps[idx] = super::heal_data::p2::certified_edge_face_gap_capped(
+                    k,
+                    b,
+                    e,
+                    old / 100.0,
+                    Some(needed),
+                )?;
+            }
+        }
+    } else {
+        for (idx, &(_, e, old, needed)) in need_gap.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            gaps[idx] = super::heal_data::p2::certified_edge_face_gap_capped(
+                k,
+                b,
+                e,
+                old / 100.0,
+                Some(needed),
+            )?;
+        }
+    }
+    let mut gap_by_slot: Vec<Option<f64>> = vec![None; edge_geom.len()];
+    for (&(slot, _, _, _), &g) in need_gap.iter().zip(&gaps) {
+        gap_by_slot[slot] = g;
+    }
+    let mut edge_widths = Vec::with_capacity(edge_geom.len());
+    for ((e, old, needed), gap) in edge_geom.into_iter().zip(gap_by_slot) {
+        let proved = match (needed, gap) {
+            (Some(n), Some(g)) => {
+                let w = n.max(g);
+                (w < old).then_some(w)
+            }
+            _ => None,
         };
         edge_widths.push((e, old, proved.map_or(old, |w| w.max(zone).min(old))));
     }
@@ -1260,6 +1327,23 @@ pub(super) fn tighten_wide_edges(
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
     let mut tightened_edges = 0;
+
+    // Pre-screen candidates serially (computing vertex/trim needs, which depend on fixed
+    // geometry and body/face tolerances, never on other edges' tolerances), then evaluate the
+    // read-only `certified_edge_face_gap_capped` bounds in parallel across workers before
+    // applying edits in exact candidate order.
+    enum WideScreen {
+        NeedGap {
+            e: EdgeId,
+            needed: f64,
+            proved: Vec<(VertexId, f64)>,
+        },
+        ErrorCheck {
+            e: EdgeId,
+            err: SolidError,
+        },
+    }
+    let mut screened: Vec<WideScreen> = Vec::new();
     for e in candidates {
         let Some(edge) = b.edges().get(e) else {
             continue;
@@ -1269,51 +1353,101 @@ pub(super) fn tighten_wide_edges(
             continue;
         }
         k.check_cancelled(OP)?;
-        // The edge/face gap is the costliest of the bounds by far (a bisection over the whole
-        // edge on each of its faces), and the edge is tightened only when every other bound
-        // proves too, to a width under `limit`: they are read first, and the gap only for an
-        // edge that passes them. An edge any of them refuses is as it was without the gap
-        // being read. Where one of them fails with an error the edge's own gap decides, as
-        // it did before them: none, the edge is left; a gap, the error stands.
-        let others = match other_needs(k, b, e, limit) {
-            Ok(others) => others,
+        match other_needs(k, b, e, limit) {
+            Ok(Some((needed, proved))) => {
+                screened.push(WideScreen::NeedGap { e, needed, proved });
+            }
+            Ok(None) => {}
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             Err(err) => {
-                if super::heal_data::p2::certified_edge_face_gap(k, b, e, limit / 100.0)?.is_none()
-                {
+                screened.push(WideScreen::ErrorCheck { e, err });
+            }
+        }
+    }
+
+    let gap_work: Vec<(usize, EdgeId, Option<f64>)> = screened
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| match item {
+            WideScreen::NeedGap { e, needed, .. } => (idx, *e, Some(*needed)),
+            WideScreen::ErrorCheck { e, .. } => (idx, *e, None),
+        })
+        .collect();
+    let mut gap_results: Vec<Option<Result<Option<f64>>>> =
+        (0..screened.len()).map(|_| None).collect();
+    if gap_work.len() >= 4 && !crate::beside::declines(k) {
+        let b_ref: &Brep = b;
+        if let Some(made) = crate::beside::work_beside(k, gap_work.len(), |wk, pos| {
+            let Some(&(idx, e, cap)) = gap_work.get(pos) else {
+                return (usize::MAX, Ok(None));
+            };
+            let res = super::heal_data::p2::certified_edge_face_gap_capped(
+                wk,
+                b_ref,
+                e,
+                limit / 100.0,
+                cap,
+            );
+            (idx, res)
+        }) {
+            for ((idx, res), counted) in made {
+                k.work_counters.add_counted(&counted);
+                if let Some(slot) = gap_results.get_mut(idx) {
+                    *slot = Some(res);
+                }
+            }
+        }
+    }
+
+    for (idx, item) in screened.into_iter().enumerate() {
+        k.check_cancelled(OP)?;
+        match item {
+            WideScreen::ErrorCheck { e, err } => {
+                let g = match gap_results.get_mut(idx).and_then(Option::take) {
+                    Some(res) => res?,
+                    None => super::heal_data::p2::certified_edge_face_gap(k, b, e, limit / 100.0)?,
+                };
+                if g.is_none() {
                     continue;
                 }
                 return Err(err);
             }
-        };
-        let Some((needed, proved)) = others else {
-            continue;
-        };
-        // (the gap enters the width through a maximum with the others: a bound at most
-        // `needed` is not needed exactly)
-        let Some(gap) = super::heal_data::p2::certified_edge_face_gap_capped(
-            k,
-            b,
-            e,
-            limit / 100.0,
-            Some(needed),
-        )?
-        else {
-            continue;
-        };
-        let needed = needed.max(gap);
-        if needed < limit {
-            let faces = edge::faces(b, e, None)?;
-            if super::tolerance_defects::try_non_regressing_local(
-                k,
-                b,
-                &index,
-                &faces,
-                &[e],
-                |b| edge::set_tolerance(b, e, needed, false, false),
-            )? {
-                ends.extend(proved);
-                tightened_edges += 1;
+            WideScreen::NeedGap { e, needed, proved } => {
+                if !b
+                    .edges()
+                    .get(e)
+                    .is_some_and(|ed| ed.tolerance.is_finite() && ed.tolerance >= limit)
+                {
+                    continue;
+                }
+                let gap = match gap_results.get_mut(idx).and_then(Option::take) {
+                    Some(res) => res?,
+                    None => super::heal_data::p2::certified_edge_face_gap_capped(
+                        k,
+                        b,
+                        e,
+                        limit / 100.0,
+                        Some(needed),
+                    )?,
+                };
+                let Some(gap) = gap else {
+                    continue;
+                };
+                let needed = needed.max(gap);
+                if needed < limit {
+                    let faces = edge::faces(b, e, None)?;
+                    if super::tolerance_defects::try_non_regressing_local(
+                        k,
+                        b,
+                        &index,
+                        &faces,
+                        &[e],
+                        |b| edge::set_tolerance(b, e, needed, false, false),
+                    )? {
+                        ends.extend(proved);
+                        tightened_edges += 1;
+                    }
+                }
             }
         }
     }
@@ -1357,6 +1491,7 @@ pub(super) fn tighten_wide_edges(
 /// # Errors
 ///
 /// Those of the enclosures (the kernel's unported and cancelled statuses).
+#[allow(dead_code)]
 pub(super) fn certified_edge_width(
     k: &Kernel,
     b: &mut Brep,

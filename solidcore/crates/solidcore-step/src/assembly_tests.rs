@@ -2383,3 +2383,76 @@ fn pcurves_are_not_taken_on_an_edge_whose_line_was_held_again() {
         asm.add_face_with_pcurves(0, plane, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves]).expect_err("pcurves on the old parameters");
     assert!(refused.contains("held from its own start"), "{refused}");
 }
+
+#[test]
+fn wavefront_face_pcurves_matches_serial_on_shared_grid() {
+    // 9x9 = 81 faces (>= MIN_FACES_FOR_PAR) sharing interior edges and vertices.
+    const G: usize = 9;
+    let mut asm = Assembly::new(1e-6, None);
+    let mut verts = [[0u32; G + 1]; G + 1];
+    for i in 0..=G {
+        for j in 0..=G {
+            verts[i][j] = asm.add_vertex([i as f64, j as f64, 0.0]).unwrap();
+        }
+    }
+    let mut h_edges = [[0u32; G]; G + 1];
+    for j in 0..=G {
+        for i in 0..G {
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [(i + 1) as f64, j as f64, 0.0] };
+            let (e, along) = asm.add_edge((j * 100 + i) as u64, line, [0.0, 1.0], [verts[i][j], verts[i + 1][j]]).unwrap();
+            assert!(along);
+            h_edges[j][i] = e;
+        }
+    }
+    let mut v_edges = [[0u32; G + 1]; G];
+    for i in 0..=G {
+        for j in 0..G {
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [i as f64, (j + 1) as f64, 0.0] };
+            let (e, along) = asm.add_edge((1000 + i * 100 + j) as u64, line, [0.0, 1.0], [verts[i][j], verts[i][j + 1]]).unwrap();
+            assert!(along);
+            v_edges[j][i] = e;
+        }
+    }
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    for j in 0..G {
+        for i in 0..G {
+            let uses = vec![
+                (h_edges[j][i], true),
+                (v_edges[j][i + 1], true),
+                (h_edges[j + 1][i], false),
+                (v_edges[j][i], false),
+            ];
+            asm.add_face((j * G + i) as u64, plane.clone(), vec![Bound::Edges(uses)], Some(0), true).unwrap();
+        }
+    }
+    // Verify DAG wave disjointness invariant.
+    let waves = asm.face_pcurve_waves();
+    assert!(waves.len() >= 2 && waves.iter().map(Vec::len).sum::<usize>() == G * G);
+    for w in &waves {
+        let mut seen_e = HashSet::new();
+        let mut seen_v = HashSet::new();
+        for &fi in w {
+            let (fe, fv) = asm.face_edge_vertex_ids(fi);
+            for e in fe {
+                assert!(seen_e.insert(e), "edge {e} shared inside wave");
+            }
+            for v in fv {
+                assert!(seen_v.insert(v), "vertex {v} shared inside wave");
+            }
+        }
+    }
+    // Compare wavefront execution against serial execution bit-for-bit.
+    let mut serial = asm.clone();
+    let serial_out: Vec<_> = (0..serial.faces.len()).map(|fi| serial.face_pcurves(fi)).collect();
+    let wave_out = asm.run_face_pcurves_wavefront();
+    assert_eq!(wave_out, serial_out);
+    assert_eq!(asm.raised_edges, serial.raised_edges);
+    assert_eq!(asm.loops_left_touching, serial.loops_left_touching);
+    for (a, b) in asm.edges.iter().zip(&serial.edges) {
+        assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+        assert_eq!(a.pcurve_tolerance.to_bits(), b.pcurve_tolerance.to_bits());
+    }
+    for (a, b) in asm.vertices.iter().zip(&serial.vertices) {
+        assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+    }
+}

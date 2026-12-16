@@ -598,6 +598,7 @@ fn validate_and_update_body(
 
     // for every face
     for f in faces {
+        let face_reports_before = rep.array.as_ref().map_or(0, |a| a.len());
         let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
             return Err(super::super::invalid("face without faceuse"));
         };
@@ -872,6 +873,13 @@ fn validate_and_update_body(
                 crate::geom::check_memo::keep_update_clean(k, d);
             }
         }
+        if only.is_none() && rep.array.as_ref().map_or(0, |a| a.len()) > face_reports_before {
+            crate::geom::check_memo::mark_face_tolerances_dirty(k, f);
+        }
+    }
+
+    if only.is_none() {
+        crate::geom::check_memo::mark_tolerances_completed(k);
     }
 
     // all done
@@ -1020,21 +1028,45 @@ fn sub_topology(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
     let mut pre_faces = face::precompute_faces_readonly(k, b, &faces, cx)?;
     for f in faces {
         k.check_cancelled(OP)?;
-        rtn &= face::face(k, b, cx, f, pre_faces.remove(&f))?;
+        let before_reports = cx.rep.array.as_ref().map_or(0, |a| a.len());
+        let ok = face::face(k, b, cx, f, pre_faces.remove(&f))?;
+        if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
+            crate::geom::check_memo::mark_face_geometry_dirty(k, f);
+            crate::geom::check_memo::mark_face_tolerances_dirty(k, f);
+        }
+        rtn &= ok;
     }
     for l in face_loops {
         k.check_cancelled(OP)?;
-        rtn &= loops::loop_(k, b, cx, l)?;
+        let before_reports = cx.rep.array.as_ref().map_or(0, |a| a.len());
+        let ok = loops::loop_(k, b, cx, l)?;
+        if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
+            if let Ok(loop_rec) = b.loop_(l) {
+                crate::geom::check_memo::mark_face_geometry_dirty(k, loop_rec.face);
+            }
+        }
+        rtn &= ok;
     }
     let mut pre_edges =
         edge::precompute_edges_readonly(k, b, &edges, cx.rep.level, cx.rep.array.is_some())?;
     for e in edges {
         k.check_cancelled(OP)?;
-        rtn &= edge::edge(k, b, cx, e, pre_edges.remove(&e))?;
+        let before_reports = cx.rep.array.as_ref().map_or(0, |a| a.len());
+        let ok = edge::edge(k, b, cx, e, pre_edges.remove(&e))?;
+        if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
+            crate::geom::check_memo::mark_edge_dirty(k, e);
+        }
+        rtn &= ok;
     }
     for v in vertices {
         k.check_cancelled(OP)?;
-        rtn &= vertex::vertex(k, b, cx, v)?;
+        let before_reports = cx.rep.array.as_ref().map_or(0, |a| a.len());
+        let ok = vertex::vertex(k, b, cx, v)?;
+        if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
+            crate::geom::check_memo::mark_vertex_dirty(k, v);
+        }
+        rtn &= ok;
     }
+    crate::geom::check_memo::mark_walk_completed(k);
     Ok(rtn)
 }

@@ -928,6 +928,9 @@ struct IsoLine<'a> {
     /// whether every iso-u integrand is a polynomial of degree 3 at most in v
     /// ([`polynomial_iso_lines`]), integrated by one 3-point Gauss piece ([`gauss3_integrate`])
     polynomial: bool,
+    /// all v-knot values of `surface`, pre-extracted once per face to avoid per-quadrature-point
+    /// `knots_with_nurb` allocations in [`trim_integrand`]
+    v_knots: &'a [f64],
 }
 
 /// Not upstream (tangency-labs/solidcore#3325): whether every iso-u integrand of a face on
@@ -1004,10 +1007,9 @@ fn trim_integrand(
     scratch: &mut [f64],
     dy: &mut [f64],
 ) -> Result<()> {
-    let pv = trim.evaluate(k, t, 1, true, true)?;
-    let (Some(p0), Some(p1)) = (pv.first().copied(), pv.get(1).copied()) else {
-        return Err(defect(SHORT_EVALUATION));
-    };
+    let mut pv = [Vec3::ZERO; 2];
+    trim.evaluate_into(k, t, true, true, &mut pv)?;
+    let [p0, p1] = pv;
     // a non-finite trim point would bisect to the depth bound and fail as step control
     if !(p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite()) {
         return Err(SolidError::mass(OP, MassFailure::TrimNotFinite));
@@ -1039,8 +1041,11 @@ fn trim_integrand(
     // often as upstream's Runge-Kutta steps; the 15-point rule, exact to degree 22, a fifth
     // of the evaluations on a sphere at the app's accuracy. A polynomial line of degree 3 at
     // most (a plane's, `polynomial_iso_lines`) one 3-point Gauss piece, exact to degree 5.
-    for v1 in surface_knots_inside(k, iso.surface, SurfParamType::V, lo, hi)?
-        .into_iter()
+    for v1 in iso
+        .v_knots
+        .iter()
+        .copied()
+        .filter(|&v| v > lo && v < hi)
         .chain(core::iter::once(hi))
     {
         if iso.polynomial {
@@ -1206,15 +1211,49 @@ where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
     use crate::mass::integrator::{OP_INTEGRAND, OP_STEP_CONTROL};
+    const STACK_N: usize = 32;
+    const STACK_DEPTH: usize = 64;
     let n = y.len();
-    let mut kronrod = vec![0.0; n];
-    let mut gauss = vec![0.0; n];
-    let mut dy = vec![0.0; n];
-    let mut centre = vec![0.0; n];
-    // the pieces still to integrate, the leftmost last (depth with each)
-    let mut stack = vec![(a, b, 0_u32)];
+    let mut kronrod_s = [0.0_f64; STACK_N];
+    let mut gauss_s = [0.0_f64; STACK_N];
+    let mut dy_s = [0.0_f64; STACK_N];
+    let mut centre_s = [0.0_f64; STACK_N];
+    let mut kronrod_h = Vec::new();
+    let mut gauss_h = Vec::new();
+    let mut dy_h = Vec::new();
+    let mut centre_h = Vec::new();
+    let (kronrod, gauss, dy, centre): (&mut [f64], &mut [f64], &mut [f64], &mut [f64]) =
+        if n <= STACK_N {
+            (
+                &mut kronrod_s[..n],
+                &mut gauss_s[..n],
+                &mut dy_s[..n],
+                &mut centre_s[..n],
+            )
+        } else {
+            kronrod_h.resize(n, 0.0);
+            gauss_h.resize(n, 0.0);
+            dy_h.resize(n, 0.0);
+            centre_h.resize(n, 0.0);
+            (&mut kronrod_h, &mut gauss_h, &mut dy_h, &mut centre_h)
+        };
+    // the pieces still to integrate, the leftmost last (depth with each): max live depth is
+    // `KRONROD_MAX_DEPTH + 1` (49 <= 64), so stack storage covers every call without allocating
+    let mut stack_buf = [(0.0_f64, 0.0_f64, 0_u32); STACK_DEPTH];
+    let mut stack_len = 1_usize;
+    if let Some(slot) = stack_buf.first_mut() {
+        *slot = (a, b, 0_u32);
+    }
+    let mut stack_overflow: Vec<(f64, f64, u32)> = Vec::new();
     let mut pieces = 0_u32;
-    while let Some((lo, hi, depth)) = stack.pop() {
+    while let Some((lo, hi, depth)) = if let Some(item) = stack_overflow.pop() {
+        Some(item)
+    } else if stack_len > 0 {
+        stack_len -= 1;
+        stack_buf.get(stack_len).copied()
+    } else {
+        None
+    } {
         k.check_cancelled(OP)?;
         pieces += 1;
         if pieces > KRONROD_MAX_PIECES {
@@ -1226,7 +1265,7 @@ where
         gauss.fill(0.0);
         // (the centre node first, as the weights' order has it)
         centre.fill(0.0);
-        integrand(mid, &mut centre)?;
+        integrand(mid, centre)?;
         if !centre.iter().all(|v| v.is_finite()) {
             return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
         }
@@ -1235,15 +1274,15 @@ where
             let wg = gauss_weights.get(i).copied().unwrap_or(0.0);
             for side in [-1.0, 1.0] {
                 dy.fill(0.0);
-                integrand(mid + side * x * half, &mut dy)?;
+                integrand(mid + side * x * half, dy)?;
                 if !dy.iter().all(|v| v.is_finite()) {
                     return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
                 }
                 for (((kv, gv), d), c) in kronrod
                     .iter_mut()
                     .zip(gauss.iter_mut())
-                    .zip(&dy)
-                    .zip(&centre)
+                    .zip(dy.iter())
+                    .zip(centre.iter())
                 {
                     let off = *d - *c;
                     *kv += wk * off;
@@ -1255,7 +1294,7 @@ where
         for (i, ((kv, gv), c)) in kronrod
             .iter_mut()
             .zip(gauss.iter_mut())
-            .zip(&centre)
+            .zip(centre.iter())
             .enumerate()
         {
             // Each rule's weights sum to 2, so the centre value's share is exactly `2 c`:
@@ -1270,7 +1309,7 @@ where
             }
         }
         if accepted {
-            for (total, part) in y.iter_mut().zip(&kronrod) {
+            for (total, part) in y.iter_mut().zip(kronrod.iter()) {
                 *total += *part;
             }
             continue;
@@ -1278,8 +1317,16 @@ where
         if depth >= KRONROD_MAX_DEPTH || unsteppable(lo, mid) || unsteppable(mid, hi) {
             return Err(SolidError::mass(OP_STEP_CONTROL, MassFailure::StepControl));
         }
-        stack.push((mid, hi, depth + 1));
-        stack.push((lo, mid, depth + 1));
+        for item in [(mid, hi, depth + 1), (lo, mid, depth + 1)] {
+            if stack_overflow.is_empty() && stack_len < STACK_DEPTH {
+                if let Some(slot) = stack_buf.get_mut(stack_len) {
+                    *slot = item;
+                    stack_len += 1;
+                }
+            } else {
+                stack_overflow.push(item);
+            }
+        }
     }
     Ok(())
 }
@@ -1304,28 +1351,40 @@ where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
     use crate::mass::integrator::OP_INTEGRAND;
+    const STACK_N: usize = 32;
     k.check_cancelled(OP)?;
     let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
     let ([_, _, x, _], [_, _, w, _]) = (KRONROD_NODES, GAUSS_WEIGHTS);
     let n = y.len();
-    let mut centre = vec![0.0; n];
-    let mut sum = vec![0.0; n];
-    let mut dy = vec![0.0; n];
-    integrand(mid, &mut centre)?;
+    let mut centre_s = [0.0_f64; STACK_N];
+    let mut sum_s = [0.0_f64; STACK_N];
+    let mut dy_s = [0.0_f64; STACK_N];
+    let mut centre_h = Vec::new();
+    let mut sum_h = Vec::new();
+    let mut dy_h = Vec::new();
+    let (centre, sum, dy): (&mut [f64], &mut [f64], &mut [f64]) = if n <= STACK_N {
+        (&mut centre_s[..n], &mut sum_s[..n], &mut dy_s[..n])
+    } else {
+        centre_h.resize(n, 0.0);
+        sum_h.resize(n, 0.0);
+        dy_h.resize(n, 0.0);
+        (&mut centre_h, &mut sum_h, &mut dy_h)
+    };
+    integrand(mid, centre)?;
     if !centre.iter().all(|v| v.is_finite()) {
         return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
     }
     for side in [-1.0, 1.0] {
         dy.fill(0.0);
-        integrand(mid + side * x * half, &mut dy)?;
+        integrand(mid + side * x * half, dy)?;
         if !dy.iter().all(|v| v.is_finite()) {
             return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
         }
-        for ((s, d), c) in sum.iter_mut().zip(&dy).zip(&centre) {
+        for ((s, d), c) in sum.iter_mut().zip(dy.iter()).zip(centre.iter()) {
             *s += w * (*d - *c);
         }
     }
-    for ((total, s), c) in y.iter_mut().zip(&sum).zip(&centre) {
+    for ((total, s), c) in y.iter_mut().zip(sum.iter()).zip(centre.iter()) {
         *total += half * (2.0 * *c + *s);
     }
     Ok(())
@@ -1406,7 +1465,18 @@ pub fn boundary_properties(
     // integrals are short already, and a band's own integral along u would cost more
     // than it saves.
     let mut floors = vec![base_v];
-    let lines = surface_knots_inside(k, surface, SurfParamType::V, base_v, top_v)?;
+    let all_v_knots = surface_knots_inside(
+        k,
+        surface,
+        SurfParamType::V,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+    )?;
+    let lines: Vec<f64> = all_v_knots
+        .iter()
+        .copied()
+        .filter(|&v| v > base_v && v < top_v)
+        .collect();
     if lines.len() >= MIN_BANDS {
         floors.extend(lines.iter().copied());
     }
@@ -1464,6 +1534,7 @@ pub fn boundary_properties(
         accuracy: accuracy / 10.0,
         scale: &scale,
         polynomial: polynomial_iso_lines(surface, trims, base_v, thickness),
+        v_knots: &all_v_knots,
     };
 
     let bands = Bands {
@@ -2438,7 +2509,6 @@ fn gap_closure(
         let [[p, sv], [su, _]] = pv;
         Ok((p, su, sv))
     };
-    let missing = || null_defect(SHORT_EVALUATION);
     // the face integration's error scales: a length per extra dimension
     let length = (10.0 * estimated_area.sqrt())
         .max(face_box(k, b, f)?.min_distance(&Extent3d::from_point(origin)));
@@ -2473,10 +2543,9 @@ fn gap_closure(
                     }
                     kronrod_integrate(k, *lo, *hi, accuracy, &scale, &mut strip, |t, dy| {
                         k.work_counters.add_mass_closure_evaluation();
-                        let d = side.trim.evaluate(k, t, 1, true, false)?;
-                        let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
-                            return Err(missing());
-                        };
+                        let mut d = [Vec3::ZERO; 2];
+                        side.trim.evaluate_into(k, t, true, false, &mut d)?;
+                        let [uv, duv] = d;
                         let (p, su, sv) = at(uv)?;
                         let mut col = [0.0; 13];
                         let zero = Vec3::new(0.0, 0.0, 0.0);
@@ -2558,17 +2627,15 @@ fn gap_closure(
                 let slope = if tb > ta { (sb - sa) / (tb - ta) } else { 0.0 };
                 kronrod_integrate(k, *lo, *hi, accuracy, &scale, &mut strip, |tau, dy| {
                     k.work_counters.add_mass_closure_evaluation();
-                    let d = side.trim.evaluate(k, tau, 1, true, false)?;
-                    let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
-                        return Err(missing());
-                    };
+                    let mut d = [Vec3::ZERO; 2];
+                    side.trim.evaluate_into(k, tau, true, false, &mut d)?;
+                    let [uv, duv] = d;
                     let (p, su, sv) = at(uv)?;
                     let dp = su * duv.x + sv * duv.y;
                     let t = sa + (tau - ta) * slope;
-                    let e = curve.evaluate(k, t, 1, true, false)?;
-                    let (Some(&ep), Some(&de)) = (e.first(), e.get(1)) else {
-                        return Err(missing());
-                    };
+                    let mut e = [Vec3::ZERO; 2];
+                    curve.evaluate_into(k, t, true, false, &mut e)?;
+                    let [ep, de] = e;
                     let mut col = [0.0; 13];
                     ruled_column(p - origin, dp, ep - origin, de * slope, 1.0, &mut col);
                     for (o, c) in dy.iter_mut().zip(col) {
@@ -3600,9 +3667,21 @@ pub fn brep_mass_properties_estimated(
     request: &MassPropertyRequest,
     attributes: &PropertyAttributes<'_>,
 ) -> Result<EstimatedMassProperties> {
+    brep_mass_properties_estimated_with_bounds(k, b, accuracy, request, attributes).map(|(m, _)| m)
+}
+
+/// [`brep_mass_properties_estimated`], also returning the exact tight bounding box computed
+/// during the estimate so callers needing both do not recompute `calculate_tight_bounding_box`.
+pub fn brep_mass_properties_estimated_with_bounds(
+    k: &Kernel,
+    b: &mut Brep,
+    accuracy: f64,
+    request: &MassPropertyRequest,
+    attributes: &PropertyAttributes<'_>,
+) -> Result<(EstimatedMassProperties, Extent3d)> {
     let accuracy = estimate_accuracy(accuracy)?;
     no_unsure_region(b)?;
-    estimate(
+    estimate_with_bounds(
         k,
         &mut QueryTopology::Mutable(b.into()),
         accuracy,
@@ -3628,11 +3707,24 @@ pub fn brep_mass_properties_estimated_prepared(
     request: &MassPropertyRequest,
     attributes: &PropertyAttributes<'_>,
 ) -> Result<EstimatedMassProperties> {
+    brep_mass_properties_estimated_prepared_with_bounds(k, b, accuracy, request, attributes)
+        .map(|(m, _)| m)
+}
+
+/// [`brep_mass_properties_estimated_prepared`], also returning the exact tight bounding box
+/// computed during the estimate.
+pub fn brep_mass_properties_estimated_prepared_with_bounds(
+    k: &Kernel,
+    b: &Brep,
+    accuracy: f64,
+    request: &MassPropertyRequest,
+    attributes: &PropertyAttributes<'_>,
+) -> Result<(EstimatedMassProperties, Extent3d)> {
     require_uv_trims(b, None)?;
     require_classification_trees(b)?;
     let accuracy = estimate_accuracy(accuracy)?;
     no_unsure_region(b)?;
-    estimate(
+    estimate_with_bounds(
         k,
         &mut QueryTopology::Prepared(b),
         accuracy,
@@ -3676,6 +3768,18 @@ fn estimate(
     attributes: &PropertyAttributes<'_>,
     may_move: bool,
 ) -> Result<EstimatedMassProperties> {
+    estimate_with_bounds(k, b, accuracy, request, attributes, may_move).map(|(r, _)| r)
+}
+
+/// [`estimate`], also returning the exact tight bounding box computed at the start of the call.
+fn estimate_with_bounds(
+    k: &Kernel,
+    b: &mut QueryTopology<'_>,
+    accuracy: f64,
+    request: &MassPropertyRequest,
+    attributes: &PropertyAttributes<'_>,
+    may_move: bool,
+) -> Result<(EstimatedMassProperties, Extent3d)> {
     let density = request.density;
     valid_api_number(accuracy)?;
     valid_api_number(density)?;
@@ -3713,10 +3817,10 @@ fn estimate(
     };
     let mid = bbox.mid();
     if may_move && far_from_origin(&bbox) && moves_by_itself(b)? {
-        return estimate_moved(k, b, accuracy, request, mid);
+        return Ok((estimate_moved(k, b, accuracy, request, mid)?, bbox));
     }
     if request.area_centroid_without_material && !has_material(b)? {
-        return area_centroid(k, b, accuracy, mid);
+        return Ok((area_centroid(k, b, accuracy, mid)?, bbox));
     }
     let properties = properties_in_box(
         k,
@@ -3811,7 +3915,7 @@ fn estimate(
     if request.moments_about == MomentsAbout::Centroid {
         finite_result(&r)?;
     }
-    Ok(r)
+    Ok((r, bbox))
 }
 
 /// How far, in multiples of its box's longest side, a body's box middle may lie from the
@@ -4504,6 +4608,7 @@ mod tests {
             accuracy: 1e-10,
             scale: &scale,
             polynomial: false,
+            v_knots: &[],
         };
         let trim = Curve::from(crate::curve::line::Line::from_points(
             Point3::new(0.5, f64::NAN, 0.0),
@@ -5241,6 +5346,27 @@ mod tests {
             // the `&mut` form still makes the trim and measures
             estimated(&k, &mut b, &request).unwrap();
             assert_eq!(missing_uv_trim(&b, None).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn estimated_with_bounds_matches_tight_bounding_box() {
+        let mut k = Kernel::default();
+        let store = no_attributes();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        let request = MassPropertyRequest::centroidal();
+        for mut b in curved_bodies(&mut k) {
+            let (m, bbox) =
+                brep_mass_properties_estimated_with_bounds(&k, &mut b, 1e-8, &request, &attrs)
+                    .unwrap();
+            let exact = qbrep::calculate_tight_bounding_box(&k, &mut b).unwrap();
+            assert_eq!(bbox.min(), exact.min());
+            assert_eq!(bbox.max(), exact.max());
+            let m2 = brep_mass_properties_estimated(&k, &mut b, 1e-8, &request, &attrs).unwrap();
+            assert_eq!(m, m2);
         }
     }
 }

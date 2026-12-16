@@ -1314,8 +1314,9 @@ impl<'t> Assembly<'t> {
         let mut domains = Vec::with_capacity(self.faces.len());
         let mut turned = vec![false; self.faces.len()];
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
-        for fi in 0..self.faces.len() {
-            match self.face_pcurves(fi) {
+        let outcomes = self.run_face_pcurves_wavefront();
+        for (fi, outcome) in outcomes.into_iter().enumerate() {
+            match outcome {
                 Ok((pc, domain, flipped, form)) => {
                     face_forms.push(form);
                     if flipped && let Some(t) = turned.get_mut(fi) {
@@ -2709,6 +2710,384 @@ impl<'t> Assembly<'t> {
         Ok((pcs, domain, flip, if wound { None } else { form }))
     }
 
+    /// Collects the global edge and vertex ids referenced by face `fi` (for dependency tracking
+    /// during speculative parallel `face_pcurves`).
+    fn face_edge_vertex_ids(&self, fi: usize) -> (Vec<u32>, Vec<u32>) {
+        let mut edges = Vec::new();
+        let mut verts = Vec::new();
+        let Some(face) = self.faces.get(fi) else {
+            return (edges, verts);
+        };
+        for l in &face.loops {
+            match l {
+                Bound::Edges(es) => {
+                    for &(e, _) in es {
+                        if !edges.contains(&e) {
+                            edges.push(e);
+                            if let Some(ed) = self.edges.get(e as usize) {
+                                for v in ed.vertices {
+                                    if !verts.contains(&v) {
+                                        verts.push(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Bound::Vertex(v) => {
+                    if !verts.contains(v) {
+                        verts.push(*v);
+                    }
+                }
+            }
+        }
+        (edges, verts)
+    }
+
+    /// Runs [`Self::face_pcurves`] for a single face `fi` on an isolated one-face mini-assembly,
+    /// returning its full result and state deltas without mutating `self`.
+    fn speculate_one_face_pcurves(&self, fi: usize) -> Option<SpeculativeFacePcurves> {
+        let face = self.faces.get(fi)?;
+        if face.given.is_some() {
+            return None;
+        }
+        let mut edge_to_local: HashMap<u32, u32> = HashMap::new();
+        let mut local_to_edge: Vec<u32> = Vec::new();
+        let mut vert_to_local: HashMap<u32, u32> = HashMap::new();
+        let mut local_to_vert: Vec<u32> = Vec::new();
+
+        let mut mini = Assembly::new(self.tol, self.trims);
+        mini.stated = self.stated;
+        mini.source_bytes = self.source_bytes;
+        mini.anchor_lines = self.anchor_lines;
+        if self.reseamed.contains(&fi) {
+            mini.reseamed.insert(0);
+        }
+
+        let mut intern_vert = |gv: u32, vertices: &mut Vec<Vertex>| -> Option<u32> {
+            if let Some(&lv) = vert_to_local.get(&gv) {
+                return Some(lv);
+            }
+            let lv = u32::try_from(vertices.len()).ok()?;
+            vertices.push(self.vertices.get(gv as usize)?.clone());
+            vert_to_local.insert(gv, lv);
+            local_to_vert.push(gv);
+            Some(lv)
+        };
+
+        let mut local_loops = Vec::with_capacity(face.loops.len());
+        for l in &face.loops {
+            match l {
+                Bound::Edges(es) => {
+                    let mut local_es = Vec::with_capacity(es.len());
+                    for &(ge, fwd) in es {
+                        let le = if let Some(&le) = edge_to_local.get(&ge) {
+                            le
+                        } else {
+                            let ed = self.edges.get(ge as usize)?;
+                            let v0 = intern_vert(ed.vertices[0], &mut mini.vertices)?;
+                            let v1 = intern_vert(ed.vertices[1], &mut mini.vertices)?;
+                            let le = u32::try_from(mini.edges.len()).ok()?;
+                            let mut cloned = ed.clone();
+                            cloned.vertices = [v0, v1];
+                            mini.edges.push(cloned);
+                            if self.raised_edges.contains(&ge) {
+                                mini.raised_edges.insert(le);
+                            }
+                            edge_to_local.insert(ge, le);
+                            local_to_edge.push(ge);
+                            le
+                        };
+                        local_es.push((le, fwd));
+                    }
+                    local_loops.push(Bound::Edges(local_es));
+                }
+                Bound::Vertex(gv) => {
+                    let lv = intern_vert(*gv, &mut mini.vertices)?;
+                    local_loops.push(Bound::Vertex(lv));
+                }
+            }
+        }
+
+        let mut local_face = face.clone();
+        local_face.loops = local_loops;
+        mini.faces.push(local_face);
+
+        let result = mini.face_pcurves(0);
+
+        let mut updated_face = mini.faces.into_iter().next()?;
+        for l in &mut updated_face.loops {
+            match l {
+                Bound::Edges(es) => {
+                    for (le, _) in es.iter_mut() {
+                        *le = *local_to_edge.get(*le as usize)?;
+                    }
+                }
+                Bound::Vertex(lv) => {
+                    *lv = *local_to_vert.get(*lv as usize)?;
+                }
+            }
+        }
+
+        let mut edge_updates = Vec::new();
+        for (le, &ge) in local_to_edge.iter().enumerate() {
+            let after = mini.edges.get(le)?;
+            let before = self.edges.get(ge as usize)?;
+            let raised = mini.raised_edges.contains(&(u32::try_from(le).ok()?));
+            if after.tolerance != before.tolerance
+                || after.pcurve_tolerance != before.pcurve_tolerance
+                || raised != self.raised_edges.contains(&ge)
+            {
+                edge_updates.push((ge, after.tolerance, after.pcurve_tolerance, raised));
+            }
+        }
+
+        let mut vertex_updates = Vec::new();
+        for (lv, &gv) in local_to_vert.iter().enumerate() {
+            let after = mini.vertices.get(lv)?;
+            let before = self.vertices.get(gv as usize)?;
+            if after.tolerance != before.tolerance {
+                vertex_updates.push((gv, after.tolerance));
+            }
+        }
+
+        Some(SpeculativeFacePcurves {
+            result,
+            updated_face,
+            edge_updates,
+            vertex_updates,
+            reseamed: mini.reseamed.contains(&0),
+            patches_extended: mini.patches_extended,
+            inner_loops_turned: mini.inner_loops_turned,
+            sides_in_vertices: mini.sides_in_vertices,
+            loops_left_touching: mini.loops_left_touching,
+            loops_joined: mini.loops_joined,
+        })
+    }
+
+    /// Partitions faces into an exact O(F) conflict-free DAG wavefront schedule: every face
+    /// `fj < fi` sharing an edge or vertex with `fi` lies in a strictly earlier wave, and no two
+    /// faces in the same wave share an edge or vertex.
+    fn face_pcurve_waves(&self) -> Vec<Vec<usize>> {
+        let mut last_edge_wave: Vec<Option<usize>> = vec![None; self.edges.len()];
+        let mut last_vert_wave: Vec<Option<usize>> = vec![None; self.vertices.len()];
+        let mut waves: Vec<Vec<usize>> = Vec::new();
+        for fi in 0..self.faces.len() {
+            let (f_edges, f_verts) = self.face_edge_vertex_ids(fi);
+            let mut wave = 0usize;
+            for &e in &f_edges {
+                if let Some(&Some(prev)) = last_edge_wave.get(e as usize) {
+                    wave = wave.max(prev.saturating_add(1));
+                }
+            }
+            for &v in &f_verts {
+                if let Some(&Some(prev)) = last_vert_wave.get(v as usize) {
+                    wave = wave.max(prev.saturating_add(1));
+                }
+            }
+            for &e in &f_edges {
+                if let Some(slot) = last_edge_wave.get_mut(e as usize) {
+                    *slot = Some(wave);
+                }
+            }
+            for &v in &f_verts {
+                if let Some(slot) = last_vert_wave.get_mut(v as usize) {
+                    *slot = Some(wave);
+                }
+            }
+            if waves.len() <= wave {
+                waves.resize_with(wave.saturating_add(1), Vec::new);
+            }
+            if let Some(bucket) = waves.get_mut(wave) {
+                bucket.push(fi);
+            }
+        }
+        waves
+    }
+
+    /// Computes `face_pcurves` across all faces using conflict-free DAG wavefronts on native
+    /// targets for large bodies (`>= 64` faces), preserving exact serial state and output order.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
+    fn run_face_pcurves_wavefront(&mut self) -> Vec<R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const MIN_FACES_FOR_PAR: usize = 64;
+        const MIN_WAVE_FOR_PAR: usize = 4;
+
+        let n = self.faces.len();
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        let env_cap = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&k| k > 0)
+            .unwrap_or(4);
+        let workers = avail.min(env_cap).min(4);
+        if n < MIN_FACES_FOR_PAR || workers <= 1 {
+            return (0..n).map(|fi| self.face_pcurves(fi)).collect();
+        }
+
+        let waves = self.face_pcurve_waves();
+        let mut outcomes: Vec<Option<R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>>> =
+            (0..n).map(|_| None).collect();
+        let mut per_face_touching: Vec<Vec<(u64, [f64; 3])>> = (0..n).map(|_| Vec::new()).collect();
+        let token = solidcore_ops::cancel::current();
+
+        for wave in waves {
+            if wave.len() < MIN_WAVE_FOR_PAR {
+                for fi in wave {
+                    let prev_len = self.loops_left_touching.len();
+                    let out = self.face_pcurves(fi);
+                    if self.loops_left_touching.len() > prev_len {
+                        let added: Vec<_> = self.loops_left_touching.drain(prev_len..).collect();
+                        if let Some(slot) = per_face_touching.get_mut(fi) {
+                            *slot = added;
+                        }
+                    }
+                    if let Some(slot) = outcomes.get_mut(fi) {
+                        *slot = Some(out);
+                    }
+                }
+                continue;
+            }
+
+            let wave_len = wave.len();
+            let wave_workers = workers.min(wave_len);
+            let next = AtomicUsize::new(0);
+            let self_ref: &Self = self;
+            let wave_ref: &[usize] = &wave;
+            let run_worker = || -> Vec<(usize, Option<SpeculativeFacePcurves>)> {
+                let mut local = Vec::new();
+                let mut work = || {
+                    loop {
+                        if solidcore_ops::cancel::is_cancelled() {
+                            break;
+                        }
+                        let pos = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&fi) = wave_ref.get(pos) else {
+                            break;
+                        };
+                        local.push((pos, self_ref.speculate_one_face_pcurves(fi)));
+                    }
+                };
+                if let Some(t) = token.as_ref() {
+                    solidcore_ops::cancel::within(t, work);
+                } else {
+                    work();
+                }
+                local
+            };
+
+            let mut wave_specs: Vec<Option<SpeculativeFacePcurves>> = (0..wave_len).map(|_| None).collect();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(wave_workers.saturating_sub(1));
+                for _ in 1..wave_workers {
+                    let h = std::thread::Builder::new()
+                        .name("step-pcurves".to_owned())
+                        .stack_size(16 << 20)
+                        .spawn_scoped(scope, &run_worker)
+                        .ok();
+                    if let Some(h) = h {
+                        handles.push(h);
+                    }
+                }
+                let own = run_worker();
+                for (pos, spec) in own {
+                    if let Some(slot) = wave_specs.get_mut(pos) {
+                        *slot = spec;
+                    }
+                }
+                for h in handles {
+                    if let Ok(chunk) = h.join() {
+                        for (pos, spec) in chunk {
+                            if let Some(slot) = wave_specs.get_mut(pos) {
+                                *slot = spec;
+                            }
+                        }
+                    }
+                }
+            });
+
+            for (pos, fi) in wave.into_iter().enumerate() {
+                let out = if let Some(spec) = wave_specs.get_mut(pos).and_then(Option::take) {
+                    self.commit_wave_face_pcurves(fi, spec, &mut per_face_touching)
+                } else {
+                    let prev_len = self.loops_left_touching.len();
+                    let res = self.face_pcurves(fi);
+                    if self.loops_left_touching.len() > prev_len {
+                        let added: Vec<_> = self.loops_left_touching.drain(prev_len..).collect();
+                        if let Some(slot) = per_face_touching.get_mut(fi) {
+                            *slot = added;
+                        }
+                    }
+                    res
+                };
+                if let Some(slot) = outcomes.get_mut(fi) {
+                    *slot = Some(out);
+                }
+            }
+        }
+
+        for entries in per_face_touching {
+            self.loops_left_touching.extend(entries);
+        }
+        outcomes
+            .into_iter()
+            .enumerate()
+            .map(|(fi, out)| match out {
+                Some(r) => r,
+                None => self.face_pcurves(fi),
+            })
+            .collect()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::type_complexity)]
+    fn run_face_pcurves_wavefront(&mut self) -> Vec<R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>> {
+        (0..self.faces.len()).map(|fi| self.face_pcurves(fi)).collect()
+    }
+
+    /// Commits a conflict-free wave face result to `self`, deferring `loops_left_touching` for
+    /// exact ascending face-index replay.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn commit_wave_face_pcurves(
+        &mut self,
+        fi: usize,
+        spec: SpeculativeFacePcurves,
+        per_face_touching: &mut [Vec<(u64, [f64; 3])>],
+    ) -> R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)> {
+        if let Some(slot) = self.faces.get_mut(fi) {
+            *slot = spec.updated_face;
+        }
+        for (e, tol, pc_tol, raised) in spec.edge_updates {
+            if let Some(ed) = self.edges.get_mut(e as usize) {
+                ed.tolerance = tol;
+                ed.pcurve_tolerance = pc_tol;
+            }
+            if raised {
+                self.raised_edges.insert(e);
+            } else {
+                self.raised_edges.remove(&e);
+            }
+        }
+        for (v, tol) in spec.vertex_updates {
+            if let Some(vx) = self.vertices.get_mut(v as usize) {
+                vx.tolerance = tol;
+            }
+        }
+        if spec.reseamed {
+            self.reseamed.insert(fi);
+        }
+        self.patches_extended += spec.patches_extended;
+        self.inner_loops_turned += spec.inner_loops_turned;
+        self.sides_in_vertices += spec.sides_in_vertices;
+        if let Some(slot) = per_face_touching.get_mut(fi) {
+            *slot = spec.loops_left_touching;
+        }
+        self.loops_joined += spec.loops_joined;
+        spec.result
+    }
+
     /// Split each spline edge of a face that winds round its axis (a thread's helix, round it
     /// dozens of times) whose pcurve there ([`wound::pcurve`]) would take more control points than
     /// [`WOUND_PCURVE_PART`]: into the fewest parts of at most that many each, at ends of its pieces
@@ -2838,6 +3217,19 @@ impl<'t> Assembly<'t> {
     pub(crate) fn pcurve_tolerance(&self) -> f64 {
         self.tol.min(crate::topology::DEFAULT_TOLERANCE)
     }
+}
+
+struct SpeculativeFacePcurves {
+    result: R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>,
+    updated_face: FaceB,
+    edge_updates: Vec<(u32, f64, f64, bool)>,
+    vertex_updates: Vec<(u32, f64)>,
+    reseamed: bool,
+    patches_extended: usize,
+    inner_loops_turned: usize,
+    sides_in_vertices: usize,
+    loops_left_touching: Vec<(u64, P3)>,
+    loops_joined: usize,
 }
 
 pub(crate) fn unsupported(what: impl std::fmt::Display) -> String {
