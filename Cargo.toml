@@ -310,6 +310,52 @@ opt-level = 1
 [profile.dev.package.cadmpeg-measure]
 opt-level = 1
 
+# The solidcore crates (non-member path dependencies, so `package."*"` above would build them at
+# opt-level 2) build at opt-level 0 in dev. solidcore-kernel is 1.2 M lines in one crate and every
+# solidcore crate below it recompiles after an edit to it; at opt-level 2 a kernel edit rebuilt the
+# example `measure_undo` in 11-12 minutes, at opt-level 0 in a fraction of that (BUILD-SPEED.md in
+# perf/kernel-build-5min). Their own tests (solidcore/Cargo.toml) have always run at opt-level 0.
+# Benchmarks and long STEP imports: `--profile kernel-bench` below. The `ci` profile keeps
+# opt-level 2 for them, as before.
+[profile.dev.package.solidcore-kernel]
+opt-level = 0
+[profile.dev.package.solidcore]
+opt-level = 0
+[profile.dev.package.solidcore-blend]
+opt-level = 0
+[profile.dev.package.solidcore-offset]
+opt-level = 0
+[profile.dev.package.solidcore-ops]
+opt-level = 0
+[profile.dev.package.solidcore-sweep]
+opt-level = 0
+[profile.dev.package.solidcore-step]
+opt-level = 0
+[profile.dev.package.solidcore-tess]
+opt-level = 0
+[profile.dev.package.solidcore-threads]
+opt-level = 0
+[profile.dev.package.solidcore-faceted]
+opt-level = 0
+[profile.dev.package.solidcore-hlr]
+opt-level = 0
+[profile.dev.package.solidcore-deform]
+opt-level = 0
+[profile.dev.package.solidcore-develop]
+opt-level = 0
+[profile.dev.package.solidcore-forms]
+opt-level = 0
+[profile.dev.package.solidcore-local]
+opt-level = 0
+[profile.dev.package.solidcore-meshfit]
+opt-level = 0
+[profile.dev.package.solidcore-convert]
+opt-level = 0
+[profile.dev.package.solidcore-record]
+opt-level = 0
+[profile.dev.package.solidcore-cadir]
+opt-level = 0
+
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
@@ -346,6 +392,93 @@ opt-level = 2
 [profile.ci.package.cadmpeg-codec-usd]
 opt-level = 2
 [profile.ci.package.cadmpeg-measure]
+opt-level = 2
+
+# The `ci` profile inherits dev's per-crate settings; CI keeps the solidcore crates at opt-level 2.
+[profile.ci.package.solidcore-kernel]
+opt-level = 2
+[profile.ci.package.solidcore]
+opt-level = 2
+[profile.ci.package.solidcore-blend]
+opt-level = 2
+[profile.ci.package.solidcore-offset]
+opt-level = 2
+[profile.ci.package.solidcore-ops]
+opt-level = 2
+[profile.ci.package.solidcore-sweep]
+opt-level = 2
+[profile.ci.package.solidcore-step]
+opt-level = 2
+[profile.ci.package.solidcore-tess]
+opt-level = 2
+[profile.ci.package.solidcore-threads]
+opt-level = 2
+[profile.ci.package.solidcore-faceted]
+opt-level = 2
+[profile.ci.package.solidcore-hlr]
+opt-level = 2
+[profile.ci.package.solidcore-deform]
+opt-level = 2
+[profile.ci.package.solidcore-develop]
+opt-level = 2
+[profile.ci.package.solidcore-forms]
+opt-level = 2
+[profile.ci.package.solidcore-local]
+opt-level = 2
+[profile.ci.package.solidcore-meshfit]
+opt-level = 2
+[profile.ci.package.solidcore-convert]
+opt-level = 2
+[profile.ci.package.solidcore-record]
+opt-level = 2
+[profile.ci.package.solidcore-cadir]
+opt-level = 2
+
+# Kernel benchmarks and long runs (a STEP import with healing): the dev build with the solidcore
+# crates at opt-level 2, as dev built them before. `cargo build --profile kernel-bench -p
+# solidcraft-kernel-solidcore --example measure_undo` (binary in target/kernel-bench/examples).
+# `lto = "off"` (no ThinLTO between one crate's codegen units) keeps an edited crate eligible for
+# mbx's learned incremental builds, which mbx turns off for optimised compiles that use ThinLTO.
+[profile.kernel-bench]
+inherits = "dev"
+lto = "off"
+[profile.kernel-bench.package.solidcore-kernel]
+opt-level = 2
+[profile.kernel-bench.package.solidcore]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-blend]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-offset]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-ops]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-sweep]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-step]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-tess]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-threads]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-faceted]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-hlr]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-deform]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-develop]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-forms]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-local]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-meshfit]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-convert]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-record]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-cadir]
 opt-level = 2
 
 [profile.release]
