@@ -92,7 +92,9 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1;
-use crate::topology::brep::validation::{check_brep_local, edge_ends, BrepCheck, CheckLevel};
+use crate::topology::brep::validation::{
+    check_local_indexed, edge_ends, BrepCheck, CheckLevel, LocalIndex,
+};
 use crate::topology::edge::{self, NotifyEnv};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
@@ -1579,6 +1581,16 @@ pub(super) fn local_check(
     faces: &[FaceId],
     edges: &[EdgeId],
 ) -> Result<Option<LocalCheck>> {
+    local_check_indexed(k, b, faces, edges, &LocalIndex::default())
+}
+
+fn local_check_indexed(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    edges: &[EdgeId],
+    index: &LocalIndex,
+) -> Result<Option<LocalCheck>> {
     if b.naming() == NamingScheme::Unknown {
         return Ok(None);
     }
@@ -1611,7 +1623,7 @@ pub(super) fn local_check(
             edgeuses.insert(eu);
         }
     }
-    let brep = check_brep_local(k, b, CheckLevel::Level2, &live_faces, &live_edges)?;
+    let brep = check_local_indexed(k, b, CheckLevel::Level2, &live_faces, &live_edges, index)?;
     let mut domain_bounds_failures = 0usize;
     for &f in &live_faces {
         let face = b.face(f)?;
@@ -1681,36 +1693,34 @@ pub(super) fn rebind_affected_edges(
     Ok(())
 }
 
-/// Runs `edit` on `b` with per-edit snapshot/rollback checking local check non-regression.
+/// Run a topology-preserving tolerance or trim edit, recording writes by both checks too.
 /// Returns `Ok(true)` if kept, `Ok(false)` if rolled back.
 pub(super) fn try_non_regressing_local(
     k: &mut Kernel,
     b: &mut Brep,
+    index: &LocalIndex,
     faces: &[FaceId],
     edges: &[EdgeId],
     edit: impl FnOnce(&mut Brep) -> Result<()>,
 ) -> Result<bool> {
-    b.with_rollback(
-        |b| {
-            let before = local_check(k, b, faces, edges)?;
-            match edit(b) {
-                Ok(()) => {}
-                Err(e) if is_fatal_error(&e) => return Err(e),
-                Err(_) => return Ok(false),
-            }
-            let after = match local_check(k, b, faces, edges) {
-                Ok(c) => c,
-                Err(e) if is_fatal_error(&e) => return Err(e),
-                Err(_) => return Ok(false),
-            };
-            let regressed = match (before.as_ref(), after.as_ref()) {
-                (Some(before), Some(after)) => after.regressed_from(before),
-                _ => false,
-            };
-            Ok(!regressed)
-        },
-        |r| matches!(r, Ok(true)),
-    )
+    b.with_heal_rollback(|b| {
+        let before = local_check_indexed(k, b, faces, edges, index)?;
+        match edit(b) {
+            Ok(()) => {}
+            Err(e) if is_fatal_error(&e) => return Err(e),
+            Err(_) => return Ok(false),
+        }
+        let after = match local_check_indexed(k, b, faces, edges, index) {
+            Ok(c) => c,
+            Err(e) if is_fatal_error(&e) => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let regressed = match (before.as_ref(), after.as_ref()) {
+            (Some(before), Some(after)) => after.regressed_from(before),
+            _ => false,
+        };
+        Ok(!regressed)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2992,7 +3002,7 @@ fn install_trim_without_growth(
     gap: f64,
 ) -> Result<bool> {
     let tols = snapshot_tolerances(b, &[e], &[])?;
-    try_non_regressing_local(k, b, &[f], &[e], |b| {
+    try_non_regressing_local(k, b, &LocalIndex::default(), &[f], &[e], |b| {
         eu1::set_uv_trim_curve(
             b,
             holder,
@@ -4205,6 +4215,36 @@ mod tests {
         let mut forest = vec![0, 0, 2, 2, 3];
         assert_eq!(root(&mut forest, 4), 2);
         assert_eq!(forest, vec![0, 0, 2, 2, 2]);
+    }
+
+    #[test]
+    fn local_heal_rejection_restores_the_body_and_keeps_the_index_usable() {
+        use super::*;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let e = b.edge_list()[0];
+        let v = edge::start_end_vertices(&b, e).unwrap().0.unwrap();
+        let faces = affected_faces(&b, &[e], &[v]).unwrap();
+        let index = LocalIndex::default();
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        let before = value(&b);
+
+        // Moving an endpoint off its incident curves must fail the same local tests
+        // with a fresh index and with one reused after the rollback.
+        for _ in 0..2 {
+            let kept = try_non_regressing_local(&mut k, &mut b, &index, &faces, &[e], |b| {
+                b.vertex_mut(v)?.point += Vec3::new(1.0, 0.0, 0.0);
+                reset_vertex_gap_caches(b, v)
+            })
+            .unwrap();
+            assert!(!kept);
+            assert_eq!(value(&b), before);
+        }
+        assert!(
+            try_non_regressing_local(&mut k, &mut b, &index, &faces, &[e], |_| Ok(())).unwrap()
+        );
     }
 
     #[test]

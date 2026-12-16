@@ -1254,6 +1254,9 @@ pub(super) fn tighten_wide_edges(
     b: &mut Brep,
     candidates: impl IntoIterator<Item = EdgeId>,
 ) -> Result<(usize, usize)> {
+    // Neither a tolerance change nor a gap cache reset changes any list or owner.
+    // Share their index across candidates, never a check result or a gap measurement.
+    let index = crate::topology::brep::validation::LocalIndex::default();
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
     let mut tightened_edges = 0;
@@ -1301,9 +1304,14 @@ pub(super) fn tighten_wide_edges(
         let needed = needed.max(gap);
         if needed < limit {
             let faces = edge::faces(b, e, None)?;
-            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &[e], |b| {
-                edge::set_tolerance(b, e, needed, false, false)
-            })? {
+            if super::tolerance_defects::try_non_regressing_local(
+                k,
+                b,
+                &index,
+                &faces,
+                &[e],
+                |b| edge::set_tolerance(b, e, needed, false, false),
+            )? {
                 ends.extend(proved);
                 tightened_edges += 1;
             }
@@ -1323,10 +1331,17 @@ pub(super) fn tighten_wide_edges(
         if needed < limit && trim_ends_within(k, b, v, needed)? {
             let edges = vertex::edges(b, v, None)?;
             let faces = super::tolerance_defects::affected_faces(b, &edges, &[v])?;
-            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &edges, |b| {
-                vertex::set_tolerance(b, v, needed, false, false)?;
-                super::tolerance_defects::reset_vertex_gap_caches(b, v)
-            })? {
+            if super::tolerance_defects::try_non_regressing_local(
+                k,
+                b,
+                &index,
+                &faces,
+                &edges,
+                |b| {
+                    vertex::set_tolerance(b, v, needed, false, false)?;
+                    super::tolerance_defects::reset_vertex_gap_caches(b, v)
+                },
+            )? {
                 tightened_vertices += 1;
             }
         }

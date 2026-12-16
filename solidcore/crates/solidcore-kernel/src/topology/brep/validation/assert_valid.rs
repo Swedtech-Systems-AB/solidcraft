@@ -463,6 +463,25 @@ pub fn check_brep_local(
     faces: &[FaceId],
     edges: &[crate::topology::EdgeId],
 ) -> Result<BrepCheck> {
+    check_local_indexed(k, b, level, faces, edges, &LocalIndex::default())
+}
+
+/// Reusable only while the body's lists, naming and geometry owners do not change.
+/// A tolerance pass may reject every candidate before checking one, so build it lazily.
+#[derive(Default)]
+pub(crate) struct LocalIndex {
+    topology: std::cell::OnceCell<base::Index>,
+    owners: std::cell::OnceCell<BTreeMap<EntityRef, ObjectRef>>,
+}
+
+pub(crate) fn check_local_indexed(
+    k: &mut Kernel,
+    b: &mut Brep,
+    level: CheckLevel,
+    faces: &[FaceId],
+    edges: &[crate::topology::EdgeId],
+    local: &LocalIndex,
+) -> Result<BrepCheck> {
     const OP: &str = "topology::brep::validation::check_brep_local";
     let naming = b.naming();
     if naming == NamingScheme::Unknown {
@@ -484,7 +503,7 @@ pub fn check_brep_local(
             "an edge to check is not an edge of the B-rep",
         ));
     }
-    let recorded = b.geometry_owner_keys().clone();
+    let recorded = local.owners.get_or_init(|| b.geometry_owner_keys().clone());
     let keys =
         |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
     let lacking = faces.iter().any(|&f| {
@@ -530,7 +549,7 @@ pub fn check_brep_local(
         }
     }
     let mut reports = AssertArray::new();
-    let index = base::Index::new(b);
+    let index = local.topology.get_or_init(|| base::Index::new(b));
     let mut cx = Cx {
         rep: Rep {
             array: Some(&mut reports),
@@ -604,7 +623,7 @@ pub(crate) fn edges_read_in_radial_order(
         },
         keys: &keys,
         given: &BTreeSet::new(),
-        index,
+        index: &index,
         edge_sets: edge::EdgeSets::default(),
         net_gaps: NetGapCache::default(),
     };
@@ -978,7 +997,7 @@ fn assert_valid_with(
         },
         keys,
         given,
-        index,
+        index: &index,
         edge_sets: edge::EdgeSets::default(),
         net_gaps: NetGapCache::default(),
     };
@@ -1118,7 +1137,7 @@ struct Cx<'a> {
     /// The faces whose trims the check built, or tried to, before its passes
     /// ([`give_face_trims`]), which its `ValidatePointers` checks on a copy.
     given: &'a BTreeSet<FaceId>,
-    index: base::Index,
+    index: &'a base::Index,
     edge_sets: edge::EdgeSets,
     net_gaps: NetGapCache,
 }
