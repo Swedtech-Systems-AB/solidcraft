@@ -435,6 +435,50 @@ opt-level = 0
 opt-level = 1
 debug = "line-tables-only"
 
+# Tests (`cargo test`, the `test` profile, which inherits dev's per-crate settings) keep the
+# solidcore crates at opt-level 2. Unoptimised, solidcore's recursive algorithms need far bigger
+# stack frames: the engine's unit tests overflowed the 8 MiB stack of a kernel worker thread
+# (crates/kernel-solidcore/src/par.rs, KERNEL_STACK) and the test binary aborted. Dev builds
+# (`cargo build`, `cargo run`, examples) keep opt-level 0 above, for fast rebuilds after a kernel edit.
+[profile.test.package.solidcore-kernel]
+opt-level = 2
+[profile.test.package.solidcore]
+opt-level = 2
+[profile.test.package.solidcore-blend]
+opt-level = 2
+[profile.test.package.solidcore-offset]
+opt-level = 2
+[profile.test.package.solidcore-ops]
+opt-level = 2
+[profile.test.package.solidcore-sweep]
+opt-level = 2
+[profile.test.package.solidcore-step]
+opt-level = 2
+[profile.test.package.solidcore-tess]
+opt-level = 2
+[profile.test.package.solidcore-threads]
+opt-level = 2
+[profile.test.package.solidcore-faceted]
+opt-level = 2
+[profile.test.package.solidcore-hlr]
+opt-level = 2
+[profile.test.package.solidcore-deform]
+opt-level = 2
+[profile.test.package.solidcore-develop]
+opt-level = 2
+[profile.test.package.solidcore-forms]
+opt-level = 2
+[profile.test.package.solidcore-local]
+opt-level = 2
+[profile.test.package.solidcore-meshfit]
+opt-level = 2
+[profile.test.package.solidcore-convert]
+opt-level = 2
+[profile.test.package.solidcore-record]
+opt-level = 2
+[profile.test.package.solidcore-cadir]
+opt-level = 2
+
 # Tests and lints (`cargo xtask ci`, GitHub CI): quick to build, quick enough to run. Light
 # optimisation, line tables only (file:line in backtraces), no LTO, no debug assertions.
 [profile.ci]
