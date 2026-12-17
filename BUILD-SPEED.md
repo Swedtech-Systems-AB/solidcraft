@@ -87,7 +87,8 @@ its third, and only at opt-level 0 or with `lto = "off"`. Its first incremental 
 
 (b2) full suite at the base config: 10 754 passed, 51 failed, 52 ignored; the 51 failures are
 there without these changes (most are mesh-convert, cadir, OpenUSD and native-import tests the
-`--no-default-features` build leaves out). `cargo test --manifest-path solidcore/Cargo.toml -p
+`--no-default-features` build leaves out). With this branch (d31482ad7f, fresh worktree): build
+74 m, suite 1 173 s, the same 10 754 passed and the identical 51 failures, no stack overflow. `cargo test --manifest-path solidcore/Cargo.toml -p
 solidcore-kernel --lib heal`: 170 passed.
 
 ## Not done (measured, rejected or open)
