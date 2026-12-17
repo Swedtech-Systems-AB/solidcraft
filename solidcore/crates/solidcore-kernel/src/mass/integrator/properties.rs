@@ -2952,8 +2952,8 @@ fn face_mass_key(
     if !face_trims_present(b, f) {
         return None;
     }
-    let face_salt = crate::query::face::bounds_memo::salt(k, b)?;
-    let fdigest = crate::query::face::bounds_memo::face_digest(b, f, face_salt)?;
+    let face_salt = crate::query::face::bounds_memo::geometry_salt(k)?;
+    let fdigest = crate::query::face::bounds_memo::face_geometry_digest(b, f, face_salt)?;
     let mut d = crate::geom::content::Digest::new();
     d.tag(0xFA55);
     d.hashed(&fdigest);
@@ -4366,8 +4366,8 @@ fn face_area_key(
     if !face_trims_present(b, f) {
         return None;
     }
-    let face_salt = crate::query::face::bounds_memo::salt(k, b)?;
-    let fdigest = crate::query::face::bounds_memo::face_digest(b, f, face_salt)?;
+    let face_salt = crate::query::face::bounds_memo::geometry_salt(k)?;
+    let fdigest = crate::query::face::bounds_memo::face_geometry_digest(b, f, face_salt)?;
     let mut d = crate::geom::content::Digest::new();
     d.tag(0xFA56);
     d.hashed(&fdigest);
@@ -5863,6 +5863,35 @@ mod tests {
                 brep_area_about(&k2, &mut b_fresh, 1e-8, AreaAbout::FaceMiddle).unwrap();
             assert_eq!(area_cached.to_bits(), area_uncached.to_bits());
             assert_eq!(area_cached.to_bits(), area_fresh.to_bits());
+
+            // Verify tolerance-only changes (as in `tighten_wide_tolerances`) still hit
+            // `FaceMassMemo` and match an uncached fresh kernel bit-for-bit.
+            let mut b_tol = b.clone_standing_for_self().unwrap();
+            let new_tol = b_tol.tolerance() * 0.5;
+            b_tol.set_tolerance(new_tol);
+            for f in b_tol.face_list().to_vec() {
+                if let Ok(fr) = b_tol.face_mut(f) {
+                    fr.tolerance = new_tol;
+                }
+            }
+            for e in b_tol.edge_list().to_vec() {
+                if let Ok(er) = b_tol.edge_mut(e) {
+                    er.tolerance = new_tol;
+                }
+            }
+            let entries_before = k1.caches.face_mass_memo.lock().unwrap().entries.len();
+            let cached_tol =
+                brep_mass_properties_estimated(&k1, &mut b_tol, 1e-8, &request, &attrs).unwrap();
+            let entries_after = k1.caches.face_mass_memo.lock().unwrap().entries.len();
+            assert_eq!(entries_after, entries_before, "tolerance-only heal must hit FaceMassMemo");
+            let mut b_tol_fresh = b_tol.clone_standing_for_self().unwrap();
+            let k3 = Kernel::default();
+            let fresh_tol =
+                brep_mass_properties_estimated(&k3, &mut b_tol_fresh, 1e-8, &request, &attrs)
+                    .unwrap();
+            assert_eq!(cached_tol, fresh_tol);
+            assert_eq!(cached_tol.area.to_bits(), baseline.area.to_bits());
+            assert_eq!(cached_tol.volume.to_bits(), baseline.volume.to_bits());
         }
     }
 }

@@ -301,16 +301,37 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
     if let Some(heal) = crate::validation::tried(body).cusps.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again();
     }
-    let healed = curve_cusp_heal_of(body, own);
-    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
+    let skipped_by_check = own.is_some_and(|check| !has_curve_cusp_failure(check));
+    let healed = if skipped_by_check { Ok(None) } else { curve_cusp_heal_of(body, own) };
+    let settled = crate::validation::settled(body)
+        || (skipped_by_check
+            && !stopped()
+            && !crate::watch::cancelled()
+            && body.smlib_kept().is_some());
+    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.cusps = Some(crate::validation::Heal { untaken, on }));
     }
     healed
 }
 
+/// Whether `check` reports any defect class that [`heal_curve_cusps`] detects and repairs
+/// (`SmBSplineCurve::Test #13` for 2D UV trims or `SmBSplineCurve::Test #14` for 3D edge curves).
+/// Unrecognized test names return `true` conservatively so the healer still inspects the body.
+fn has_curve_cusp_failure(check: &CheckFailure) -> bool {
+    check.tests.iter().any(|t| match kind(&t.name).as_deref() {
+        Some("SmBSplineCurve::Test #13" | "SmBSplineCurve::Test #14") | None => true,
+        Some(_) => false,
+    })
+}
+
 /// [`heal_curve_cusps_given_check`], run.
 fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, CurveCuspHeal)>> {
+    if let Some(check) = own
+        && !has_curve_cusp_failure(check)
+    {
+        return Ok(None);
+    }
     let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(None);
@@ -683,13 +704,19 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
     if let Some(heal) = crate::validation::tried(body).seams.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again::<()>().map(|_| SeamHealOutcome::Unchanged);
     }
-    let healed = periodic_seam_heal_of(body, own);
+    let skipped_by_check = own.is_some_and(|check| !has_periodic_seam_failure(check));
+    let healed = if skipped_by_check { Ok(SeamHealOutcome::Unchanged) } else { periodic_seam_heal_of(body, own) };
     let untaken = match &healed {
         Ok(SeamHealOutcome::Unchanged) => Some(crate::validation::Untaken::NotKept),
         Ok(SeamHealOutcome::Healed(..)) => None,
         Err(e) => crate::validation::Untaken::of::<()>(&Err(e.clone())),
     };
-    if let Some(untaken) = untaken.filter(|_| crate::validation::settled(body)) {
+    let settled = crate::validation::settled(body)
+        || (skipped_by_check
+            && !stopped()
+            && !crate::watch::cancelled()
+            && crate::validation::tried(body).cusps.is_some());
+    if let Some(untaken) = untaken.filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.seams = Some(crate::validation::Heal { untaken, on }));
     }
@@ -1014,5 +1041,13 @@ mod tests {
         let stripped = without_exempt(mixed, &[5, 6, 59, 82]).expect("non-exempt test kept");
         assert_eq!(stripped.failures, 1);
         assert_eq!(stripped.tests.len(), 1);
+    }
+
+    #[test]
+    fn has_curve_cusp_failure_filters_only_non_cusp_known_tests() {
+        assert!(!has_curve_cusp_failure(&failed(&[("SmBrep::Test #59 Tolerance", 4), ("SmEdge::Test #7", 2)])));
+        assert!(has_curve_cusp_failure(&failed(&[("SmBSplineCurve::Test #13", 1)])));
+        assert!(has_curve_cusp_failure(&failed(&[("SmBSplineCurve::Test #14", 3)])));
+        assert!(has_curve_cusp_failure(&failed(&[("Unrecognized check line", 1)])));
     }
 }

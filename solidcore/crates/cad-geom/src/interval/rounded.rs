@@ -62,6 +62,18 @@ const WIDEN_ABS: f64 = 1.0e-300;
 /// Below this, `|x| WIDEN_REL` is under the normal range (`9e-293 * 2.3e-16 = 2.07e-308`,
 /// less than `f64::MIN_POSITIVE`, 2.2250738585072014e-308).
 const WIDEN_TINY: f64 = 9.0e-293;
+/// Below this, `|x| * WIDEN_REL` is strictly under half an ulp of [`WIDEN_ABS`]
+/// (`0.5 * 2^-1050 ~= 3.913e-317`, `1.7e-301 * 2.3e-16 = 3.91e-317`), so
+/// `|x| * WIDEN_REL + WIDEN_ABS == WIDEN_ABS` bit for bit.
+const WIDEN_ABS_FLOOR: f64 = 1.7e-301;
+/// Exact bit pattern of [`widening_tiny`] at [`WIDEN_ABS`] (`1.0e-300`), the most frequent
+/// tiny interval endpoint (produced by `round_down(0.0)` / `round_up(0.0)`).
+const WIDEN_AT_ABS: f64 = f64::from_bits(0x01a5_6e1f_c2f8_f35a);
+/// Exact bit pattern of [`widening_tiny`] at `2.0 * WIDEN_ABS`.
+const WIDEN_AT_2ABS: f64 = f64::from_bits(0x01a5_6e1f_c2f8_f35c);
+/// Normal-range product fast-path threshold: `1.5e-154 * 1.5e-154 = 2.25e-308 > f64::MIN_POSITIVE`,
+/// so two finite factors with magnitudes `>= PRODUCT_NORMAL_FLOOR` never produce a subnormal.
+const PRODUCT_NORMAL_FLOOR: f64 = 1.5e-154;
 
 /// `|x| * 2.3e-16 + 1.0e-300`, bit for bit, the amount [`round_down`] and [`round_up`]
 /// move `x` by (not the fork's, which writes the expression; the value is the same).
@@ -75,9 +87,22 @@ const WIDEN_TINY: f64 = 9.0e-293;
 #[inline]
 fn widening(x: f64) -> f64 {
     let a = x.abs();
-    if a > 0.0 && a < WIDEN_TINY {
+    if a >= WIDEN_TINY {
+        return a * WIDEN_REL + WIDEN_ABS;
+    }
+    if a <= WIDEN_ABS_FLOOR {
+        return WIDEN_ABS;
+    }
+    if a == WIDEN_ABS {
+        return WIDEN_AT_ABS;
+    }
+    if a == 2.0 * WIDEN_ABS {
+        return WIDEN_AT_2ABS;
+    }
+    if a < WIDEN_TINY {
         return widening_tiny(a);
     }
+    // NaN (neither `>= WIDEN_TINY` nor `< WIDEN_TINY`)
     a * WIDEN_REL + WIDEN_ABS
 }
 
@@ -118,6 +143,14 @@ fn two_product(x: f64, y: f64) -> (f64, f64) {
 /// other product is the floating one.
 #[inline]
 fn product(a: f64, b: f64) -> f64 {
+    // Pure FP fast path avoids XMM->GPR `to_bits()` stalls for normal non-subnormal products
+    // and exact zeros (NaN fails `>=` and `==` and falls through to `a * b`).
+    if (a.abs() >= PRODUCT_NORMAL_FLOOR && b.abs() >= PRODUCT_NORMAL_FLOOR)
+        || a == 0.0
+        || b == 0.0
+    {
+        return a * b;
+    }
     let (ba, bb) = (a.to_bits(), b.to_bits());
     let (ea, eb) = ((ba >> 52) & 0x7ff, (bb >> 52) & 0x7ff);
     // |a b| < 2^(ea + eb - 2044): under 2^-1075 (rounds to 0, no assist) for ea + eb <= 969;
@@ -482,37 +515,58 @@ impl Mul for Ivl {
     type Output = Self;
     #[inline]
     fn mul(self, b: Self) -> Self {
-        // A point operand (both ends the same bits, as `Ivl::from` makes) gives two distinct
-        // end products, not four: the other two are the same products again, which the min
-        // and max below take unchanged, so these are the four-product ends bit for bit.
-        if b.lo.to_bits() == b.hi.to_bits() || self.lo.to_bits() == self.hi.to_bits() {
-            let (p0, p1) = if b.lo.to_bits() == b.hi.to_bits() {
-                (product(self.lo, b.lo), product(self.hi, b.lo))
-            } else {
-                (product(self.lo, b.lo), product(self.lo, b.hi))
-            };
+        // A point operand (`lo == hi` in IEEE float, false for NaN; signed zeros `[-0.0, +0.0]`
+        // widen identically to `[-WIDEN_ABS, +WIDEN_ABS]`) gives two distinct end products, not
+        // four: the other two match, so these are the four-product ends bit for bit.
+        if b.lo == b.hi {
+            let p0 = product(self.lo, b.lo);
+            let p1 = product(self.hi, b.lo);
             if p0.is_nan() || p1.is_nan() {
                 return Self::whole();
             }
             return Self::checked(cmin(p0, p1), cmax(p0, p1));
         }
-        // Sign-separated finite intervals determine their min and max from two products,
+        if self.lo == self.hi {
+            let p0 = product(self.lo, b.lo);
+            let p1 = product(self.lo, b.hi);
+            if p0.is_nan() || p1.is_nan() {
+                return Self::whole();
+            }
+            return Self::checked(cmin(p0, p1), cmax(p0, p1));
+        }
+        // Finite intervals where at least one operand does not strictly straddle zero determine
+        // their min and max from two products (no 0 * Inf is possible when both are finite),
         // matching the four-product ends bit for bit.
-        if self.lo <= self.hi && b.lo <= b.hi {
-            if self.lo > 0.0 && self.hi < f64::INFINITY {
-                if b.lo > 0.0 && b.hi < f64::INFINITY {
+        if self.lo <= self.hi
+            && b.lo <= b.hi
+            && self.lo > f64::NEG_INFINITY
+            && self.hi < f64::INFINITY
+            && b.lo > f64::NEG_INFINITY
+            && b.hi < f64::INFINITY
+        {
+            if self.lo >= 0.0 {
+                if b.lo >= 0.0 {
                     return Self::checked(product(self.lo, b.lo), product(self.hi, b.hi));
                 }
-                if b.hi < 0.0 && b.lo > f64::NEG_INFINITY {
+                if b.hi <= 0.0 {
                     return Self::checked(product(self.hi, b.lo), product(self.lo, b.hi));
                 }
-            } else if self.hi < 0.0 && self.lo > f64::NEG_INFINITY {
-                if b.hi < 0.0 && b.lo > f64::NEG_INFINITY {
+                return Self::checked(product(self.hi, b.lo), product(self.hi, b.hi));
+            }
+            if self.hi <= 0.0 {
+                if b.hi <= 0.0 {
                     return Self::checked(product(self.hi, b.hi), product(self.lo, b.lo));
                 }
-                if b.lo > 0.0 && b.hi < f64::INFINITY {
+                if b.lo >= 0.0 {
                     return Self::checked(product(self.lo, b.hi), product(self.hi, b.lo));
                 }
+                return Self::checked(product(self.lo, b.hi), product(self.lo, b.lo));
+            }
+            if b.lo >= 0.0 {
+                return Self::checked(product(self.lo, b.hi), product(self.hi, b.hi));
+            }
+            if b.hi <= 0.0 {
+                return Self::checked(product(self.hi, b.lo), product(self.lo, b.lo));
             }
         }
         let p0 = product(self.lo, b.lo);
@@ -1107,6 +1161,145 @@ mod tests {
                 bits(sin_cos_local(Ivl::from(x))),
                 bits(divided(Ivl::from(x)))
             );
+        }
+    }
+
+    /// Fast paths in [`widening`], [`product`], and [`Ivl::mul`] match the unoptimized
+    /// four-product / `widening_tiny` reference bit for bit across all sign quadrants,
+    /// signed zeros, tiny/subnormal thresholds, infinities, NaNs, and reversed intervals.
+    #[test]
+    fn optimized_interval_ops_match_reference_bit_for_bit() {
+        fn ref_widening(x: f64) -> f64 {
+            let a = x.abs();
+            if a > 0.0 && a < WIDEN_TINY {
+                return widening_tiny(a);
+            }
+            a * WIDEN_REL + WIDEN_ABS
+        }
+        fn ref_product(a: f64, b: f64) -> f64 {
+            let (ba, bb) = (a.to_bits(), b.to_bits());
+            let (ea, eb) = ((ba >> 52) & 0x7ff, (bb >> 52) & 0x7ff);
+            if (ea + eb).wrapping_sub(970) >= 54 || ea == 0 || eb == 0 {
+                return a * b;
+            }
+            product_subnormal(a, b).unwrap_or(a * b)
+        }
+        fn ref_mul(a: Ivl, b: Ivl) -> Ivl {
+            let p0 = ref_product(a.lo, b.lo);
+            let rest = [
+                ref_product(a.lo, b.hi),
+                ref_product(a.hi, b.lo),
+                ref_product(a.hi, b.hi),
+            ];
+            let mut lo = p0;
+            let mut hi = p0;
+            for pi in rest {
+                if pi.is_nan() {
+                    return Ivl::whole();
+                }
+                lo = cmin(lo, pi);
+                hi = cmax(hi, pi);
+            }
+            if lo.is_nan() || hi.is_nan() {
+                Ivl::whole()
+            } else {
+                Ivl::new(lo - ref_widening(lo), hi + ref_widening(hi))
+            }
+        }
+
+        assert_eq!(WIDEN_AT_ABS.to_bits(), widening_tiny(WIDEN_ABS).to_bits());
+        assert_eq!(
+            WIDEN_AT_2ABS.to_bits(),
+            widening_tiny(2.0 * WIDEN_ABS).to_bits()
+        );
+        let vals = [
+            f64::NEG_INFINITY,
+            -1.0e200,
+            -3.5,
+            -1.5e-154,
+            -1.0e-154,
+            -1.0e-200,
+            -9.0e-293,
+            -2.0e-300,
+            -1.0e-300,
+            -1.7e-301,
+            -1.0e-310,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1.0e-310,
+            1.7e-301,
+            1.0e-300,
+            2.0e-300,
+            3.0e-300,
+            9.0e-293,
+            1.0e-200,
+            1.0e-154,
+            1.5e-154,
+            2.25,
+            1.0e200,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for &x in &vals {
+            let got = widening(x);
+            let want = ref_widening(x);
+            if want.is_nan() {
+                assert!(got.is_nan(), "widening({x:?})");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "widening({x:?})");
+            }
+        }
+        for &a in &vals {
+            for &b in &vals {
+                let got = product(a, b);
+                let want = ref_product(a, b);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "product({a:?}, {b:?})");
+                } else {
+                    assert_eq!(got.to_bits(), want.to_bits(), "product({a:?}, {b:?})");
+                }
+            }
+        }
+        let ivls = [
+            Ivl::new(0.0, 0.0),
+            Ivl::new(-0.0, 0.0),
+            Ivl::new(-0.0, -0.0),
+            Ivl::new(0.0, 2.5),
+            Ivl::new(-2.5, 0.0),
+            Ivl::new(1.0, 3.0),
+            Ivl::new(-3.0, -1.0),
+            Ivl::new(-2.0, 3.0),
+            Ivl::new(-1.0e-300, 1.0e-300),
+            Ivl::new(0.0, 1.0e-300),
+            Ivl::new(1.0e-300, 1.0e-154),
+            Ivl::new(-1.0e-154, 1.0e-300),
+            Ivl::new(f64::NEG_INFINITY, -1.0),
+            Ivl::new(0.0, f64::INFINITY),
+            Ivl::new(f64::NEG_INFINITY, 0.0),
+            Ivl::new(1.0, f64::INFINITY),
+            Ivl::whole(),
+            Ivl::new(3.0, 1.0),
+            Ivl::new(f64::NAN, 1.0),
+            Ivl::new(1.0, f64::NAN),
+            Ivl::from(2.5),
+            Ivl::from(-1.0e-300),
+            Ivl::from(0.0),
+            Ivl::from(f64::INFINITY),
+        ];
+        for &a in &ivls {
+            for &b in &ivls {
+                let got = a * b;
+                let want = ref_mul(a, b);
+                assert_eq!(
+                    [got.lo.to_bits(), got.hi.to_bits()],
+                    [want.lo.to_bits(), want.hi.to_bits()],
+                    "mul({a:?}, {b:?}): got={got:?} want={want:?}"
+                );
+            }
         }
     }
 }

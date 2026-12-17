@@ -449,11 +449,11 @@ impl CachedFitGap {
 pub struct FitGapMemo {
     gaps: std::collections::BTreeMap<ContentId, CachedFitGap>,
     order: std::collections::VecDeque<ContentId>,
-    /// The largest-gap samples (edge parameter, face parameters) of
+    /// The largest-gap samples (edge parameter, face parameters, 3D gap length) of
     /// [`crate::topology::edgeuse::p1::calc_max_edge_face_gap`]'s gap functions, keyed by
-    /// [`gap_sample_key`]: whichever of the fit and the model check samples an edge on a face
-    /// first, the other takes its sample.
-    samples: std::collections::BTreeMap<ContentId, (f64, Point2)>,
+    /// [`gap_sample_key`]: whichever of `edge_face_largest_gap`, the fit tolerance, and the
+    /// model check samples an edge on a face first, the others take its sample.
+    samples: std::collections::BTreeMap<ContentId, (f64, Point2, f64)>,
     sample_order: std::collections::VecDeque<ContentId>,
 }
 
@@ -491,12 +491,17 @@ impl FitGapMemo {
 
     /// The largest-gap sample remembered for `key`, if any.
     pub(crate) fn sample(&self, key: ContentId) -> Option<(f64, Point2)> {
-        self.samples.get(&key).copied()
+        self.samples.get(&key).map(|&(t, uv, _)| (t, uv))
     }
 
-    /// Remembers the largest-gap sample `at` for `key`, evicting the oldest entry past
-    /// [`FIT_GAP_MEMO_CAPACITY`].
-    pub(crate) fn insert_sample(&mut self, key: ContentId, at: (f64, Point2)) {
+    /// The largest-gap sample length remembered for `key`, if any.
+    pub(crate) fn sample_length(&self, key: ContentId) -> Option<f64> {
+        self.samples.get(&key).map(|&(_, _, len)| len)
+    }
+
+    /// Remembers the largest-gap sample `at` `(edge_t, face_uv, gap_3d)` for `key`, evicting
+    /// the oldest entry past [`FIT_GAP_MEMO_CAPACITY`].
+    pub(crate) fn insert_sample(&mut self, key: ContentId, at: (f64, Point2, f64)) {
         if let Some(existing) = self.samples.get_mut(&key) {
             *existing = at;
             return;

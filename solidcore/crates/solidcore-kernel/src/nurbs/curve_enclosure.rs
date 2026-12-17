@@ -270,6 +270,199 @@ fn ders_basis_into_slice<T: GnScalar>(
     }
 }
 
+/// Interval specialization of [`ders_basis_into_slice`] that precomputes the outward-rounded
+/// reciprocal of each knot-span denominator `ndu(j, r)` once and multiplies in the derivative
+/// loop, producing bit-identical `Ivl` results to `Ivl::div` with far fewer divisions and
+/// widenings per span.
+fn ders_basis_ivl_into_slice(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: Ivl,
+    d: usize,
+    ders_out: &mut [Ivl],
+) {
+    let cols = p + 1;
+    ders_out.fill(IZ);
+    if p <= STACK_DEG {
+        let mut ndu = [IZ; STACK_CAP * STACK_CAP];
+        let mut inv_ndu = [None; STACK_CAP * STACK_CAP];
+        let mut left = [IZ; STACK_CAP];
+        let mut right = [IZ; STACK_CAP];
+        let mut a = [IZ; 2 * STACK_CAP];
+        ders_basis_ivl_core(
+            u,
+            k,
+            p,
+            x,
+            d,
+            &mut ndu[..cols * cols],
+            &mut inv_ndu[..cols * cols],
+            &mut left[..cols],
+            &mut right[..cols],
+            &mut a[..2 * cols],
+            ders_out,
+        );
+    } else {
+        let mut ndu = vec![IZ; cols * cols];
+        let mut inv_ndu = vec![None; cols * cols];
+        let mut left = vec![IZ; cols];
+        let mut right = vec![IZ; cols];
+        let mut a = vec![IZ; 2 * cols];
+        ders_basis_ivl_core(
+            u,
+            k,
+            p,
+            x,
+            d,
+            &mut ndu,
+            &mut inv_ndu,
+            &mut left,
+            &mut right,
+            &mut a,
+            ders_out,
+        );
+    }
+}
+
+#[inline]
+fn ivl_reciprocal(d: Ivl) -> Option<Ivl> {
+    (d.lo > 0.0 || d.hi < 0.0).then(|| Ivl::checked(1.0 / d.hi, 1.0 / d.lo))
+}
+
+#[inline]
+fn ivl_mul_recip(num: Ivl, inv: Option<Ivl>) -> Ivl {
+    match inv {
+        Some(r) => num * r,
+        None => Ivl::whole(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ders_basis_ivl_core(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: Ivl,
+    d: usize,
+    ndu_buf: &mut [Ivl],
+    inv_buf: &mut [Option<Ivl>],
+    left: &mut [Ivl],
+    right: &mut [Ivl],
+    a_buf: &mut [Ivl],
+    ders_out: &mut [Ivl],
+) {
+    let (k, p) = (k as isize, p as isize);
+    let pu = p as usize;
+    let cols = pu + 1;
+    let mut ndu = MatMut {
+        cols,
+        data: ndu_buf,
+    };
+    let at = |v: &[Ivl], i: isize| {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| v.get(i))
+            .copied()
+            .unwrap_or(IZ)
+    };
+    let put = |v: &mut [Ivl], i: isize, val: Ivl| {
+        if let Some(y) = usize::try_from(i).ok().and_then(|i| v.get_mut(i)) {
+            *y = val;
+        }
+    };
+    let set_inv = |v: &mut [Option<Ivl>], i: isize, j: isize, val: Option<Ivl>| {
+        if let (Ok(iu), Ok(ju)) = (usize::try_from(i), usize::try_from(j)) {
+            if ju < cols {
+                if let Some(slot) = v.get_mut(iu * cols + ju) {
+                    *slot = val;
+                }
+            }
+        }
+    };
+    let get_inv = |v: &[Option<Ivl>], i: isize, j: isize| -> Option<Ivl> {
+        let iu = usize::try_from(i).ok()?;
+        let ju = usize::try_from(j).ok()?;
+        if ju >= cols {
+            return None;
+        }
+        v.get(iu * cols + ju).copied().flatten()
+    };
+
+    ndu.set(0, 0, Ivl::from(1.0));
+    for j in 1..=p {
+        put(left, j, x - Ivl::from(knot(u, k + 1 - j)));
+        put(right, j, Ivl::from(knot(u, k + j)) - x);
+        let mut saved = IZ;
+        for r in 0..j {
+            let denom = Ivl::from(knot(u, k + r + 1)) - Ivl::from(knot(u, k + 1 - j + r));
+            ndu.set(j, r, denom);
+            let inv = ivl_reciprocal(denom);
+            set_inv(inv_buf, j, r, inv);
+            let temp = ivl_mul_recip(ndu.at(r, j - 1), inv);
+            ndu.set(r, j, saved + at(right, r + 1) * temp);
+            saved = at(left, j - r) * temp;
+        }
+        ndu.set(j, j, saved);
+    }
+    let mut ders = MatMut {
+        cols,
+        data: ders_out,
+    };
+    for j in 0..=p {
+        ders.set(0, j, ndu.at(j, p));
+    }
+    let mut a = MatMut {
+        cols,
+        data: a_buf,
+    };
+    let du = if (d as isize) < p { d as isize } else { p };
+    for r in 0..=p {
+        let (mut s1, mut s2) = (0_isize, 1_isize);
+        a.set(0, 0, Ivl::from(1.0));
+        for kk in 1..=du {
+            let mut dd = IZ;
+            let rk = r - kk;
+            let pk = p - kk;
+            if r >= kk {
+                a.set(s2, 0, ivl_mul_recip(a.at(s1, 0), get_inv(inv_buf, pk + 1, rk)));
+                dd = a.at(s2, 0) * ndu.at(rk, pk);
+            }
+            let j1 = if rk >= -1 { 1 } else { -rk };
+            let j2 = if r - 1 <= pk { kk - 1 } else { p - r };
+            for j in j1..=j2 {
+                a.set(
+                    s2,
+                    j,
+                    ivl_mul_recip(
+                        a.at(s1, j) - a.at(s1, j - 1),
+                        get_inv(inv_buf, pk + 1, rk + j),
+                    ),
+                );
+                dd = dd + a.at(s2, j) * ndu.at(rk + j, pk);
+            }
+            if r <= pk {
+                a.set(
+                    s2,
+                    kk,
+                    ivl_mul_recip(IZ - a.at(s1, kk - 1), get_inv(inv_buf, pk + 1, r)),
+                );
+                dd = dd + a.at(s2, kk) * ndu.at(r, pk);
+            }
+            ders.set(kk, r, dd);
+            core::mem::swap(&mut s1, &mut s2);
+        }
+    }
+    let mut f = p as f64;
+    for kk in 1..=du {
+        let fk = Ivl::from(f);
+        for j in 0..=p {
+            ders.set(kk, j, ders.at(kk, j) * fk);
+        }
+        f *= (p - kk) as f64;
+    }
+}
+
 /// Flat matrix version of the station's `ders_basis`, returning `ders.at(r, j)` for
 /// `0 <= r <= d`, `0 <= j <= p` without allocating a `Vec<Vec<T>>`.
 #[must_use]
@@ -495,7 +688,7 @@ fn derivs_over(
         // over [a, b] are its Taylor polynomials at the middle m, from exact point
         // derivatives (rounding only)
         let m = 0.5 * (a + b);
-        ders_basis_into_slice(&cn.u, k, p, Ivl::from(m), p, nb_buf);
+        ders_basis_ivl_into_slice(&cn.u, k, p, Ivl::from(m), p, nb_buf);
         for d in 0..=p {
             let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
             let row_off = d * p_len;
@@ -554,15 +747,29 @@ fn derivs_over(
             }
         }
         let dt = Ivl::new(a, b) - Ivl::from(m);
+        // Precompute `dt^s * (1 / s!)` once per span for `s = 0..=p` instead of recomputing
+        // the power and interval division for every `(d, j)` pair with `s = j - d`.
+        let mut c_step_stack = [IZ; STACK_CAP];
+        let mut c_step_heap = Vec::new();
+        let c_step: &mut [Ivl] = if p <= STACK_DEG {
+            &mut c_step_stack[..p_len]
+        } else {
+            c_step_heap.resize(p_len, IZ);
+            &mut c_step_heap
+        };
+        let mut pwr = Ivl::from(1.0);
+        let mut fact = 1.0_f64;
+        for (s, slot) in c_step.iter_mut().enumerate() {
+            if s > 0 {
+                pwr = pwr * dt;
+                fact *= s as f64;
+            }
+            *slot = pwr * (Ivl::from(1.0) / Ivl::from(fact));
+        }
         for d in 0..=ld {
-            let (mut x, mut y, mut z, mut w, mut pwr) = (IZ, IZ, IZ, IZ, Ivl::from(1.0));
-            let mut f = 1.0_f64;
+            let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
             for j in d..=p {
-                if j > d {
-                    pwr = pwr * dt;
-                    f *= (j - d) as f64;
-                }
-                let c = pwr * (Ivl::from(1.0) / Ivl::from(f));
+                let c = c_step.get(j - d).copied().unwrap_or(IZ);
                 let aj = at1(am, j, VZ);
                 x = x + aj.x * c;
                 y = y + aj.y * c;
@@ -575,6 +782,7 @@ fn derivs_over(
             }
         }
         let w0 = at1(wv, 0, IZ);
+        let inv_w0 = ivl_reciprocal(w0);
         for d in 0..=ld {
             let mut v = at1(av, d, VZ);
             let mut c = 1.0_f64;
@@ -582,15 +790,16 @@ fn derivs_over(
                 c = c * (d - i + 1) as f64 / i as f64;
                 let wi = at1(wv, i, IZ);
                 let cdi = at1(cv, d - i, VZ);
-                v.x = v.x - Ivl::from(c) * wi * cdi.x;
-                v.y = v.y - Ivl::from(c) * wi * cdi.y;
-                v.z = v.z - Ivl::from(c) * wi * cdi.z;
+                let cwi = Ivl::from(c) * wi;
+                v.x = v.x - cwi * cdi.x;
+                v.y = v.y - cwi * cdi.y;
+                v.z = v.z - cwi * cdi.z;
             }
             if let Some(cd) = cv.get_mut(d) {
                 *cd = V3 {
-                    x: v.x / w0,
-                    y: v.y / w0,
-                    z: v.z / w0,
+                    x: ivl_mul_recip(v.x, inv_w0),
+                    y: ivl_mul_recip(v.y, inv_w0),
+                    z: ivl_mul_recip(v.z, inv_w0),
                 };
             }
         }
@@ -652,6 +861,12 @@ mod tests {
                 for (a, b) in got.data.iter().zip(&expected.data) {
                     assert_eq!(a.lo.to_bits(), b.lo.to_bits(), "p={p} t={t}");
                     assert_eq!(a.hi.to_bits(), b.hi.to_bits(), "p={p} t={t}");
+                }
+                let mut got_ivl = vec![IZ; (p + 1) * (p + 1)];
+                ders_basis_ivl_into_slice(&u, sp, p, Ivl::from(t), p, &mut got_ivl);
+                for (a, b) in got_ivl.iter().zip(&expected.data) {
+                    assert_eq!(a.lo.to_bits(), b.lo.to_bits(), "ivl p={p} t={t}");
+                    assert_eq!(a.hi.to_bits(), b.hi.to_bits(), "ivl p={p} t={t}");
                 }
             }
         }
