@@ -762,7 +762,7 @@ pub fn init_vertex_face_gap(b: &mut Brep, vu: VertexuseId) -> Result<()> {
 /// `Surface::is_singularity`.
 pub(crate) fn uv_on_singular_side(
     k: &Kernel,
-    b: &mut Brep,
+    b: &Brep,
     vu: VertexuseId,
 ) -> Result<Option<Point2>> {
     let Some(eu) = edgeuse(b, vu)? else {
@@ -771,9 +771,12 @@ pub(crate) fn uv_on_singular_side(
     let Some(prev) = b.edgeuse(eu)?.cw else {
         return Ok(None);
     };
-    if eu1::uv_trim_curve(b, eu)?.0.is_none() || eu1::uv_trim_curve(b, prev)?.0.is_none() {
+    let Some(this_ext) = crate::topology::trimming_tools::edge_uv_extremes_from_trim(k, b, eu)? else {
         return Ok(None);
-    }
+    };
+    let Some(prev_ext) = crate::topology::trimming_tools::edge_uv_extremes_from_trim(k, b, prev)? else {
+        return Ok(None);
+    };
     let Some(f) = eu1::face(b, eu)? else {
         return Ok(None);
     };
@@ -781,8 +784,8 @@ pub(crate) fn uv_on_singular_side(
         return Ok(None);
     };
     let tol = b.vertex(v)?.tolerance;
-    let this_uv = crate::topology::trimming_tools::edge_uv_extremes(k, b, eu)?.start;
-    let prev_uv = crate::topology::trimming_tools::edge_uv_extremes(k, b, prev)?.end;
+    let this_uv = this_ext.start;
+    let prev_uv = prev_ext.end;
     let meet = EFF_ZERO_PARAM * 1000.0;
     let (du, dv) = ((this_uv.x - prev_uv.x).abs(), (this_uv.y - prev_uv.y).abs());
     if du <= meet && dv <= meet {
@@ -970,7 +973,14 @@ impl SectorBrep for Reading<'_> {
         want_first_deriv: bool,
         ok_to_make: bool,
     ) -> Option<Result<crate::topology::edgeuse::p3::NormalizedEval>> {
-        if ok_to_make {
+        if ok_to_make
+            && self
+                .b
+                .edgeuse(eu)
+                .ok()
+                .and_then(|r| r.uv_trim_curve.as_ref())
+                .is_none()
+        {
             return None;
         }
         let this = &*self;
@@ -1256,6 +1266,18 @@ pub fn compute_uv_point(
     uv_point_in(k, &mut Changing(b), vu, ok_to_make)?.ok_or_else(|| {
         SolidError::port_invariant(OP, "ComputeUVPoint gave up on a B-rep it may change")
     })
+}
+
+/// Read-only form of [`compute_uv_point`] on `&Brep`: returns `Ok(None)` whenever a step
+/// would need to mutate `b` (such as creating a missing UV trim curve or running a global
+/// point solve).
+pub(crate) fn compute_uv_point_read_only(
+    k: &Kernel,
+    b: &Brep,
+    vu: VertexuseId,
+    ok_to_make: bool,
+) -> Result<Option<Point2>> {
+    uv_point_in(k, &mut Reading::for_vertexuse(b, vu), vu, ok_to_make)
 }
 
 /// [`compute_uv_point`] on `b`; `None` when a step that could change a B-rep only read
@@ -2106,6 +2128,32 @@ pub(crate) fn is_sector_missing_seam_with(
         u: s.io.sector_missing_seam_u,
         v: s.io.sector_missing_seam_v,
     })
+}
+
+/// Read-only form of [`is_sector_missing_seam_with`] on `&Brep`: returns `Ok(None)` when
+/// computing the sector would mutate `b` (missing trim or global point solve).
+pub(crate) fn is_sector_missing_seam_read_only_with(
+    k: &Kernel,
+    b: &Brep,
+    vu: VertexuseId,
+    uv_space_okay: bool,
+    points: &mut UvPoints,
+) -> Result<Option<MissingSeam>> {
+    let Some(s) = uv_sector_in(
+        k,
+        &mut Reading::for_vertexuse(b, vu),
+        vu,
+        uv_space_okay,
+        points,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(MissingSeam {
+        missing: s.io.sector_missing_seam_u || s.io.sector_missing_seam_v,
+        u: s.io.sector_missing_seam_u,
+        v: s.io.sector_missing_seam_v,
+    }))
 }
 
 /// `IsOnPole`: whether the vertex maps to a pole of its face's surface (through the

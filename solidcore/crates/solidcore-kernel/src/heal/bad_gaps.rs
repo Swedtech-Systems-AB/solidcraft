@@ -325,11 +325,11 @@ fn vertex_gaps_and_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<(f64, V
 }
 
 fn probe_edge_tube_reaches_trimmed(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
-    b.with_rollback_untouched(|probe| edge_tube_reaches_trimmed(k, probe, e), |_| false)
+    b.with_local_rollback(|probe| edge_tube_reaches_trimmed(k, probe, e), |_| false)
 }
 
 fn probe_vertex_ball_reaches(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
-    b.with_rollback_untouched(|probe| vertex_ball_reaches(k, probe, v), |_| false)
+    b.with_local_rollback(|probe| vertex_ball_reaches(k, probe, v), |_| false)
 }
 
 #[allow(clippy::too_many_arguments)]

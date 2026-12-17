@@ -281,22 +281,44 @@ fn heal_parts(
     }
     let done: Vec<ItemHeal> = {
         let outcomes: &[Outcome] = outcomes;
+        let face_count_of = |idx: usize| {
+            items
+                .get(idx)
+                .and_then(|(_, of)| of.first())
+                .and_then(|&j| jobs.get(j))
+                .map_or(0, |j| j.body.face_count())
+        };
         // Dispatch heaviest bodies first (LPT) so large parts start immediately alongside small
-        // ones; results are placed back in original `items` order for deterministic output.
+        // ones, while capping simultaneous heavy heals (>= 500 faces) to at most 2 so multi-part
+        // imports with many large failing bodies never hold 3-4 full healing clones in RAM at once
+        // (inner `beside::work_beside` keeps remaining cores busy). Results are placed back in
+        // original `items` order for deterministic output.
+        const HEAVY_HEAL_FACES: usize = 500;
+        const MAX_CONCURRENT_HEAVY_HEALS: usize = 2;
         let mut order: Vec<usize> = (0..items.len()).collect();
-        order.sort_by(|&a, &b| {
-            let faces = |idx: usize| {
-                items
-                    .get(idx)
-                    .and_then(|(_, of)| of.first())
-                    .and_then(|&j| jobs.get(j))
-                    .map_or(0, |j| j.body.face_count())
-            };
-            faces(b).cmp(&faces(a)).then(a.cmp(&b))
-        });
+        order.sort_by(|&a, &b| face_count_of(b).cmp(&face_count_of(a)).then(a.cmp(&b)));
+        let heavy_gate = (Mutex::new(0usize), Condvar::new());
+        struct HeavyPermit<'a>(&'a (Mutex<usize>, Condvar));
+        impl Drop for HeavyPermit<'_> {
+            fn drop(&mut self) {
+                let mut active = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *active = active.saturating_sub(1);
+                self.0.1.notify_one();
+            }
+        }
         let ran = crate::par::map_on_threads(&order, workers.max(1), |&idx| {
             let Some((item, of)) = items.get(idx) else {
                 return ItemHeal::default();
+            };
+            let _heavy_permit = if face_count_of(idx) >= HEAVY_HEAL_FACES {
+                let mut active = heavy_gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+                while *active >= MAX_CONCURRENT_HEAVY_HEALS {
+                    active = heavy_gate.1.wait(active).unwrap_or_else(PoisonError::into_inner);
+                }
+                *active += 1;
+                Some(HeavyPermit(&heavy_gate))
+            } else {
+                None
             };
             let done = heal_item(jobs, outcomes, *item, of, heals);
             if let Some(progress) = progress {

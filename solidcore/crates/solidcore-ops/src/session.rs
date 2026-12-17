@@ -80,7 +80,11 @@ static SHARED_MEMOS: Mutex<Option<SharedMemos>> = Mutex::new(None);
 /// pool makes). The application calls it once, beside [`set_fixes`], with the memos its
 /// own kernel pool shares.
 pub fn set_shared_memos(m: SharedMemos) {
-    *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(m);
+    *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(m.clone());
+    let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
+    for k in idle.iter_mut() {
+        k.share_memos(&m);
+    }
 }
 
 /// A failed call, as the failure callback sees it. More fields come (the call's arguments,
@@ -960,7 +964,12 @@ fn run_with<T: Answer>(
     // share it shares as every call does: the application's, or this thread's.
     let counted = token.as_ref().is_some_and(|c| c.polls().is_some());
     let mut k = if counted { fresh() } else { take() };
-    if let Some(memos) = thread_memos() {
+    let shared = SHARED_MEMOS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let memos = shared.or_else(thread_memos);
+    if let Some(memos) = memos {
         k.share_memos(&memos);
     }
     start_clean(&mut k);
@@ -1447,6 +1456,27 @@ pub(crate) fn measure_body_taken<T: Answer>(
 ///
 /// # Errors
 /// Those of [`measure_body`].
+/// Runs `f` on `body`'s own B-rep in place under [`Brep::with_local_rollback`] and always rolls
+/// back every local mutation (`|_| false`), avoiding a full `brep_copy_mapped` clone for
+/// read-only checks that only write caches, `validate_only`, tolerances, or lazy UV trims.
+pub(crate) fn measure_body_in_place<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            b.with_local_rollback(|br| f(k, br), |_| false)
+        }));
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
 pub(crate) fn measure_body_mapped<T: Answer>(
     call: &'static str,
     body: &Body,
