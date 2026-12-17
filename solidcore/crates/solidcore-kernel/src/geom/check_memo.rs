@@ -151,6 +151,7 @@ impl CheckMemo {
 /// The digests of one body's faces, edges and vertices, and which of them were clean when
 /// its check began.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Stars {
     /// The level of the check the digests are for (0 to 2): the level their keys are read at.
     level: u8,

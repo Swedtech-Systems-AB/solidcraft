@@ -80,11 +80,12 @@ static SHARED_MEMOS: Mutex<Option<SharedMemos>> = Mutex::new(None);
 /// pool makes). The application calls it once, beside [`set_fixes`], with the memos its
 /// own kernel pool shares.
 pub fn set_shared_memos(m: SharedMemos) {
-    *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(m.clone());
     let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
     for k in idle.iter_mut() {
         k.share_memos(&m);
     }
+    drop(idle);
+    *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(m);
 }
 
 /// A failed call, as the failure callback sees it. More fields come (the call's arguments,

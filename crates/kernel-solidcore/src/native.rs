@@ -2,7 +2,7 @@
 //! Exact: a decoded body is the encoded one, number for number, for the same producer.
 use crate::{Body, KernelError, Result, guard};
 use cad_geom::det::DetMath;
-use solidcore_record::native::{self as file, Runtime, Saved};
+use solidcore_record::native::{self as file, Runtime, Saved, SavedRef};
 
 mod metadata;
 mod preview;
@@ -43,10 +43,10 @@ pub fn encode_native_body(body: &Body) -> Result<Vec<u8>> {
             return encode_held(body, &stored);
         }
         let runtime = Runtime { size: body.size, coarse_missing: None };
-        let saved = Saved { solid: body.record().clone(), metadata: metadata::encode(body)?, runtime };
+        let metadata = metadata::encode(body)?;
         // The record's own checks: no geometric reconstruction.
-        check(&saved)?;
-        file::encode(&saved).map_err(refused)
+        solidcore_ops::record_check::geometry(body.record()).map_err(invalid)?;
+        file::encode_ref(&SavedRef { solid: body.record(), metadata: &metadata, runtime: &runtime }).map_err(refused)
     })
 }
 

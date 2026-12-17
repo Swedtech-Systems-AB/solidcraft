@@ -2371,7 +2371,7 @@ mod tests {
         }
         let mut found = None;
         for &vu in &vus {
-            if let Some(uv) = uv_on_singular_side(&k, &mut b, vu).unwrap() {
+            if let Some(uv) = uv_on_singular_side(&k, &b, vu).unwrap() {
                 found = Some((vu, uv));
                 break;
             }
@@ -2395,7 +2395,7 @@ mod tests {
             (1000.0 * reach, false),
         ] {
             b.vertex_mut(v).unwrap().point = pole + side * d;
-            let got = uv_on_singular_side(&k, &mut b, vu).unwrap();
+            let got = uv_on_singular_side(&k, &b, vu).unwrap();
             if kept {
                 assert_eq!(got, Some(trim_start), "{d:e} off the pole, reach {reach:e}");
             } else {

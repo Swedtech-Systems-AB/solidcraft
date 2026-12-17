@@ -824,7 +824,11 @@ fn check_with_keys_counted_inner(
             let written = stamps.as_ref() != Some(&b.write_stamps());
             (true, false, written.then(|| stars(b, salt)))
         }
-        (Ok((c, _, _)), Some(salt)) if c.pointers.is_passed() => {
+        (Ok((c, _, true)), Some(salt))
+            if c.pointers.is_passed()
+                && c.assert_valid.is_some()
+                && !c.pointer_reports.reports().iter().any(is_failure) =>
+        {
             let written = stamps.as_ref() != Some(&b.write_stamps());
             (false, true, written.then(|| stars(b, salt)))
         }
@@ -2396,8 +2400,10 @@ mod tests {
         let warm = check_brep_local(&mut k_warm, &mut b_warm, CheckLevel::Level2, &all_faces, &all_edges)
             .unwrap();
 
-        let mut k_fresh = Kernel::default();
-        k_fresh.memoize_curve_caches = false;
+        let mut k_fresh = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
         let mut b_fresh = b.clone_standing_for_self().unwrap();
         let fresh = check_brep_local(
             &mut k_fresh,
@@ -2464,8 +2470,10 @@ mod tests {
             check_brep_scoped(&mut k_par, &mut b_par, CheckLevel::Level2, ValidityScope::Body)
                 .unwrap();
 
-        let mut k_ser = Kernel::default();
-        k_ser.memoize_curve_caches = false;
+        let mut k_ser = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
         let mut b_ser = b.clone_standing_for_self().unwrap();
         let ser =
             check_brep_scoped(&mut k_ser, &mut b_ser, CheckLevel::Level2, ValidityScope::Body)

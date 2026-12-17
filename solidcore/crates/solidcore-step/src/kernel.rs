@@ -747,7 +747,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
                     for _ in 1..workers {
                         if let Ok(h) = std::thread::Builder::new()
                             .name("step-flux".to_owned())
-                            .spawn_scoped(scope, &run_worker)
+                            .spawn_scoped(scope, run_worker)
                         {
                             handles.push(h);
                         }

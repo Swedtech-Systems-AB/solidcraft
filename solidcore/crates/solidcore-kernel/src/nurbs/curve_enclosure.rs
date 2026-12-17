@@ -231,7 +231,7 @@ fn ders_basis_core<T: GnScalar>(
 
 /// Evaluates `ders_basis` into caller-owned row-major slice `ders_out` (length `(d + 1) * (p + 1)`),
 /// keeping all scratch storage on the stack for `p <= STACK_DEG`.
-fn ders_basis_into_slice<T: GnScalar>(
+pub(crate) fn ders_basis_into_slice<T: GnScalar>(
     u: &[f64],
     k: usize,
     p: usize,
@@ -247,34 +247,30 @@ fn ders_basis_into_slice<T: GnScalar>(
         let mut left = [zero; STACK_CAP];
         let mut right = [zero; STACK_CAP];
         let mut a = [zero; 2 * STACK_CAP];
-        ders_basis_core(
-            u,
-            k,
-            p,
-            x,
-            d,
-            &mut ndu[..cols * cols],
-            &mut left[..cols],
-            &mut right[..cols],
-            &mut a[..2 * cols],
-            ders_out,
-        );
-    } else {
-        let mut ndu = vec![zero; cols * cols];
-        let mut left = vec![zero; cols];
-        let mut right = vec![zero; cols];
-        let mut a = vec![zero; 2 * cols];
-        ders_basis_core(
-            u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, ders_out,
-        );
+        if let (Some(ndu_s), Some(left_s), Some(right_s), Some(a_s)) = (
+            ndu.get_mut(..cols * cols),
+            left.get_mut(..cols),
+            right.get_mut(..cols),
+            a.get_mut(..2 * cols),
+        ) {
+            ders_basis_core(u, k, p, x, d, ndu_s, left_s, right_s, a_s, ders_out);
+            return;
+        }
     }
+    let mut ndu = vec![zero; cols * cols];
+    let mut left = vec![zero; cols];
+    let mut right = vec![zero; cols];
+    let mut a = vec![zero; 2 * cols];
+    ders_basis_core(
+        u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, ders_out,
+    );
 }
 
 /// Interval specialization of [`ders_basis_into_slice`] that precomputes the outward-rounded
 /// reciprocal of each knot-span denominator `ndu(j, r)` once and multiplies in the derivative
 /// loop, producing bit-identical `Ivl` results to `Ivl::div` with far fewer divisions and
 /// widenings per span.
-fn ders_basis_ivl_into_slice(
+pub(crate) fn ders_basis_ivl_into_slice(
     u: &[f64],
     k: usize,
     p: usize,
@@ -290,39 +286,37 @@ fn ders_basis_ivl_into_slice(
         let mut left = [IZ; STACK_CAP];
         let mut right = [IZ; STACK_CAP];
         let mut a = [IZ; 2 * STACK_CAP];
-        ders_basis_ivl_core(
-            u,
-            k,
-            p,
-            x,
-            d,
-            &mut ndu[..cols * cols],
-            &mut inv_ndu[..cols * cols],
-            &mut left[..cols],
-            &mut right[..cols],
-            &mut a[..2 * cols],
-            ders_out,
-        );
-    } else {
-        let mut ndu = vec![IZ; cols * cols];
-        let mut inv_ndu = vec![None; cols * cols];
-        let mut left = vec![IZ; cols];
-        let mut right = vec![IZ; cols];
-        let mut a = vec![IZ; 2 * cols];
-        ders_basis_ivl_core(
-            u,
-            k,
-            p,
-            x,
-            d,
-            &mut ndu,
-            &mut inv_ndu,
-            &mut left,
-            &mut right,
-            &mut a,
-            ders_out,
-        );
+        if let (Some(ndu_s), Some(inv_s), Some(left_s), Some(right_s), Some(a_s)) = (
+            ndu.get_mut(..cols * cols),
+            inv_ndu.get_mut(..cols * cols),
+            left.get_mut(..cols),
+            right.get_mut(..cols),
+            a.get_mut(..2 * cols),
+        ) {
+            ders_basis_ivl_core(
+                u, k, p, x, d, ndu_s, inv_s, left_s, right_s, a_s, ders_out,
+            );
+            return;
+        }
     }
+    let mut ndu = vec![IZ; cols * cols];
+    let mut inv_ndu = vec![None; cols * cols];
+    let mut left = vec![IZ; cols];
+    let mut right = vec![IZ; cols];
+    let mut a = vec![IZ; 2 * cols];
+    ders_basis_ivl_core(
+        u,
+        k,
+        p,
+        x,
+        d,
+        &mut ndu,
+        &mut inv_ndu,
+        &mut left,
+        &mut right,
+        &mut a,
+        ders_out,
+    );
 }
 
 #[inline]
@@ -638,30 +632,32 @@ fn derivs_over(
     let mut av_heap = Vec::new();
     let mut wv_heap = Vec::new();
     let mut cv_heap = Vec::new();
-    let (nb_buf, am, wm): (&mut [Ivl], &mut [V3<Ivl>], &mut [Ivl]) = if p <= STACK_DEG {
-        (
-            &mut nb_stack[..p_len * p_len],
-            &mut am_stack[..p_len],
-            &mut wm_stack[..p_len],
-        )
-    } else {
-        nb_heap.resize(p_len * p_len, IZ);
-        am_heap.resize(p_len, VZ);
-        wm_heap.resize(p_len, IZ);
-        (&mut nb_heap, &mut am_heap, &mut wm_heap)
-    };
-    let (av, wv, cv): (&mut [V3<Ivl>], &mut [Ivl], &mut [V3<Ivl>]) = if ld <= STACK_DEG {
-        (
-            &mut av_stack[..ld_len],
-            &mut wv_stack[..ld_len],
-            &mut cv_stack[..ld_len],
-        )
-    } else {
-        av_heap.resize(ld_len, VZ);
-        wv_heap.resize(ld_len, IZ);
-        cv_heap.resize(ld_len, VZ);
-        (&mut av_heap, &mut wv_heap, &mut cv_heap)
-    };
+    let (nb_buf, am, wm): (&mut [Ivl], &mut [V3<Ivl>], &mut [Ivl]) =
+        if let (Some(nb), Some(a_s), Some(w_s)) = (
+            nb_stack.get_mut(..p_len * p_len),
+            am_stack.get_mut(..p_len),
+            wm_stack.get_mut(..p_len),
+        ) {
+            (nb, a_s, w_s)
+        } else {
+            nb_heap.resize(p_len * p_len, IZ);
+            am_heap.resize(p_len, VZ);
+            wm_heap.resize(p_len, IZ);
+            (&mut nb_heap, &mut am_heap, &mut wm_heap)
+        };
+    let (av, wv, cv): (&mut [V3<Ivl>], &mut [Ivl], &mut [V3<Ivl>]) =
+        if let (Some(a_s), Some(w_s), Some(c_s)) = (
+            av_stack.get_mut(..ld_len),
+            wv_stack.get_mut(..ld_len),
+            cv_stack.get_mut(..ld_len),
+        ) {
+            (a_s, w_s, c_s)
+        } else {
+            av_heap.resize(ld_len, VZ);
+            wv_heap.resize(ld_len, IZ);
+            cv_heap.resize(ld_len, VZ);
+            (&mut av_heap, &mut wv_heap, &mut cv_heap)
+        };
 
     for k in k0..=k1 {
         let ki = k as isize;
@@ -751,8 +747,8 @@ fn derivs_over(
         // the power and interval division for every `(d, j)` pair with `s = j - d`.
         let mut c_step_stack = [IZ; STACK_CAP];
         let mut c_step_heap = Vec::new();
-        let c_step: &mut [Ivl] = if p <= STACK_DEG {
-            &mut c_step_stack[..p_len]
+        let c_step: &mut [Ivl] = if let Some(s) = c_step_stack.get_mut(..p_len) {
+            s
         } else {
             c_step_heap.resize(p_len, IZ);
             &mut c_step_heap

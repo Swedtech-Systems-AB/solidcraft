@@ -461,7 +461,6 @@ impl EdgeOwners {
 
     /// The owners of the keys `check`'s failed reports name, by the identities the check ran on
     /// `b`, a copy of the body that `map` maps `originals`' edges to, gives them.
-    #[allow(dead_code)]
     fn of(b: &Brep, map: &CopyBrepMap<EntityRef>, originals: &[EdgeId], check: &BrepCheck) -> Self {
         let mut index_of = BTreeMap::new();
         for &original in originals {

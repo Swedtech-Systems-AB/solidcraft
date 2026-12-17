@@ -185,19 +185,28 @@ fn grid_rounded(p: f64, e: f64) -> f64 {
 /// `None` where the product is not under the normal range after all (the caller's floating
 /// product is then normal). Both factors are scaled by `2^300`, so the product, its error
 /// and the grid `2^-1074` (now `2^-474`) are normal numbers, rounded once to that grid as
-/// the floating product is (ties to even).
+/// the floating product is (ties to even). Dekker's `two_product` error term is only needed
+/// when `units` lands on an exact half-integer tie.
 #[cold]
 #[inline(never)]
 fn product_subnormal(a: f64, b: f64) -> Option<f64> {
-    // |a|, |b| < 1 (ea + eb < 1024 with both at least 1), at least 2^-1022: scaled, at
-    // least 2^-722 and under 2^300, their product at least 2^-476
-    let (p, e) = two_product(a.abs() * pow2(300), b.abs() * pow2(300));
+    const INTEGER: f64 = 4_503_599_627_370_496.0;
+    let sa = a.abs() * pow2(300);
+    let sb = b.abs() * pow2(300);
+    let p = sa * sb;
     let units = p * pow2(474);
     if units >= pow2(52) {
         return None;
     }
+    let rounded = (units + INTEGER) - INTEGER;
+    let n = if (units - rounded).abs() == 0.5 {
+        let (_, e) = two_product(sa, sb);
+        grid_rounded(units, e)
+    } else {
+        rounded
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let n = grid_rounded(units, e) as u64;
+    let n = n as u64;
     let sign = (a.to_bits() ^ b.to_bits()) & (1 << 63);
     Some(f64::from_bits(sign | n))
 }
@@ -205,15 +214,31 @@ fn product_subnormal(a: f64, b: f64) -> Option<f64> {
 /// [`widening`] for a positive finite `a` under [`WIDEN_TINY`]: `a WIDEN_REL` rounded once
 /// to the subnormal grid `2^-1074` (ties to even), then its sum with [`WIDEN_ABS`] rounded,
 /// as the floating operations round them. Everything is scaled by `2^600`, so no operation
-/// meets a subnormal number: `a 2^600` is at least `2^-474`, the grid is `2^-474`, and
-/// `a WIDEN_REL 2^600` is under `2^52` of its units (`a WIDEN_REL < 2^-1022`). The sum and
-/// the scaling back are of normal numbers, so they round as the unscaled sum does.
+/// meets a subnormal number. Dekker's `two_product` error term is only evaluated on the rare
+/// exact half-unit tie `(units - rounded).abs() == 0.5`.
 #[cold]
 #[inline(never)]
 fn widening_tiny(a: f64) -> f64 {
-    let (p, e) = two_product(a * pow2(600), WIDEN_REL);
-    let t = grid_rounded(p * pow2(474), e) * pow2(-474);
-    (t + WIDEN_ABS * pow2(600)) * pow2(-600)
+    const INTEGER: f64 = 4_503_599_627_370_496.0;
+    const WIDEN_ABS_SCALED: f64 = WIDEN_ABS * pow2(600);
+    let sa = a * pow2(600);
+    let p = sa * WIDEN_REL;
+    let units = p * pow2(474);
+    let rounded = (units + INTEGER) - INTEGER;
+    let n = if (units - rounded).abs() == 0.5 {
+        widening_tiny_tie(sa, units)
+    } else {
+        rounded
+    };
+    let t = n * pow2(-474);
+    (t + WIDEN_ABS_SCALED) * pow2(-600)
+}
+
+#[cold]
+#[inline(never)]
+fn widening_tiny_tie(sa: f64, units: f64) -> f64 {
+    let (_, e) = two_product(sa, WIDEN_REL);
+    grid_rounded(units, e)
 }
 
 /// `sm_Ivl`: the closed interval `[lo, hi]`.
@@ -515,9 +540,10 @@ impl Mul for Ivl {
     type Output = Self;
     #[inline]
     fn mul(self, b: Self) -> Self {
-        // A point operand (`lo == hi` in IEEE float, false for NaN; signed zeros `[-0.0, +0.0]`
-        // widen identically to `[-WIDEN_ABS, +WIDEN_ABS]`) gives two distinct end products, not
-        // four: the other two match, so these are the four-product ends bit for bit.
+        // Select the two endpoint pairs `(x0, y0)` and `(x1, y1)` whose products give the
+        // exact four-product `[lo, hi]` whenever either operand is a point or both are finite
+        // and at least one does not strictly straddle zero. Sharing a single `product` +
+        // `checked` tail keeps the code tiny enough to inline cleanly into hot loops.
         if b.lo == b.hi {
             let p0 = product(self.lo, b.lo);
             let p1 = product(self.hi, b.lo);
@@ -534,9 +560,6 @@ impl Mul for Ivl {
             }
             return Self::checked(cmin(p0, p1), cmax(p0, p1));
         }
-        // Finite intervals where at least one operand does not strictly straddle zero determine
-        // their min and max from two products (no 0 * Inf is possible when both are finite),
-        // matching the four-product ends bit for bit.
         if self.lo <= self.hi
             && b.lo <= b.hi
             && self.lo > f64::NEG_INFINITY
@@ -544,31 +567,41 @@ impl Mul for Ivl {
             && b.lo > f64::NEG_INFINITY
             && b.hi < f64::INFINITY
         {
-            if self.lo >= 0.0 {
+            let pair = if self.lo >= 0.0 {
                 if b.lo >= 0.0 {
-                    return Self::checked(product(self.lo, b.lo), product(self.hi, b.hi));
+                    Some((self.lo, b.lo, self.hi, b.hi))
+                } else if b.hi <= 0.0 {
+                    Some((self.hi, b.lo, self.lo, b.hi))
+                } else {
+                    Some((self.hi, b.lo, self.hi, b.hi))
                 }
+            } else if self.hi <= 0.0 {
                 if b.hi <= 0.0 {
-                    return Self::checked(product(self.hi, b.lo), product(self.lo, b.hi));
+                    Some((self.hi, b.hi, self.lo, b.lo))
+                } else if b.lo >= 0.0 {
+                    Some((self.lo, b.hi, self.hi, b.lo))
+                } else {
+                    Some((self.lo, b.hi, self.lo, b.lo))
                 }
-                return Self::checked(product(self.hi, b.lo), product(self.hi, b.hi));
-            }
-            if self.hi <= 0.0 {
-                if b.hi <= 0.0 {
-                    return Self::checked(product(self.hi, b.hi), product(self.lo, b.lo));
-                }
-                if b.lo >= 0.0 {
-                    return Self::checked(product(self.lo, b.hi), product(self.hi, b.lo));
-                }
-                return Self::checked(product(self.lo, b.hi), product(self.lo, b.lo));
-            }
-            if b.lo >= 0.0 {
-                return Self::checked(product(self.lo, b.hi), product(self.hi, b.hi));
-            }
-            if b.hi <= 0.0 {
-                return Self::checked(product(self.hi, b.lo), product(self.lo, b.lo));
+            } else if b.lo >= 0.0 {
+                Some((self.lo, b.hi, self.hi, b.hi))
+            } else if b.hi <= 0.0 {
+                Some((self.hi, b.lo, self.lo, b.lo))
+            } else {
+                None
+            };
+            if let Some((x0, y0, x1, y1)) = pair {
+                return Self::checked(product(x0, y0), product(x1, y1));
             }
         }
+        Self::mul_four(self, b)
+    }
+}
+
+impl Ivl {
+    #[cold]
+    #[inline(never)]
+    fn mul_four(self, b: Self) -> Self {
         let p0 = product(self.lo, b.lo);
         let rest = [
             product(self.lo, b.hi),
