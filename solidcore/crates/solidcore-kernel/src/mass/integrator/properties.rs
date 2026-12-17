@@ -1246,13 +1246,13 @@ where
     let mut dy_h = Vec::new();
     let mut centre_h = Vec::new();
     let (kronrod, gauss, dy, centre): (&mut [f64], &mut [f64], &mut [f64], &mut [f64]) =
-        if n <= STACK_N {
-            (
-                &mut kronrod_s[..n],
-                &mut gauss_s[..n],
-                &mut dy_s[..n],
-                &mut centre_s[..n],
-            )
+        if let (Some(ks), Some(gs), Some(ds), Some(cs)) = (
+            kronrod_s.get_mut(..n),
+            gauss_s.get_mut(..n),
+            dy_s.get_mut(..n),
+            centre_s.get_mut(..n),
+        ) {
+            (ks, gs, ds, cs)
         } else {
             kronrod_h.resize(n, 0.0);
             gauss_h.resize(n, 0.0);
@@ -1383,14 +1383,17 @@ where
     let mut centre_h = Vec::new();
     let mut sum_h = Vec::new();
     let mut dy_h = Vec::new();
-    let (centre, sum, dy): (&mut [f64], &mut [f64], &mut [f64]) = if n <= STACK_N {
-        (&mut centre_s[..n], &mut sum_s[..n], &mut dy_s[..n])
-    } else {
-        centre_h.resize(n, 0.0);
-        sum_h.resize(n, 0.0);
-        dy_h.resize(n, 0.0);
-        (&mut centre_h, &mut sum_h, &mut dy_h)
-    };
+    let (centre, sum, dy): (&mut [f64], &mut [f64], &mut [f64]) =
+        if let (Some(cs), Some(ss), Some(ds)) =
+            (centre_s.get_mut(..n), sum_s.get_mut(..n), dy_s.get_mut(..n))
+        {
+            (cs, ss, ds)
+        } else {
+            centre_h.resize(n, 0.0);
+            sum_h.resize(n, 0.0);
+            dy_h.resize(n, 0.0);
+            (&mut centre_h, &mut sum_h, &mut dy_h)
+        };
     integrand(mid, centre)?;
     if !centre.iter().all(|v| v.is_finite()) {
         return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));

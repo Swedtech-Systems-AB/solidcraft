@@ -1768,7 +1768,7 @@ fn apply_mutual_slit_pair(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
-    plan: MutualSlitPlan,
+    plan: &MutualSlitPlan,
 ) -> Result<f64> {
     ignore_soft(face3::notify(
         b,
@@ -2176,7 +2176,7 @@ enum EqualPairPlan {
         loop_id: LoopId,
         lu0: LoopuseId,
         unlink_eus: [EdgeuseId; 4],
-        plan: ThreeFaceStitchPlan,
+        plan: Box<ThreeFaceStitchPlan>,
     },
 }
 
@@ -2209,7 +2209,7 @@ fn plan_fold_equal_pair(
         loop_id,
         lu0,
         unlink_eus,
-        plan,
+        plan: Box::new(plan),
     }))
 }
 
@@ -2221,7 +2221,7 @@ fn apply_fold_equal_pair(
     plan: EqualPairPlan,
 ) -> Result<f64> {
     match plan {
-        EqualPairPlan::MutualSlit(plan) => apply_mutual_slit_pair(k, b, env, plan),
+        EqualPairPlan::MutualSlit(plan) => apply_mutual_slit_pair(k, b, env, &plan),
         EqualPairPlan::ThreeFace {
             face,
             loop_id,
@@ -2229,6 +2229,7 @@ fn apply_fold_equal_pair(
             unlink_eus,
             plan,
         } => {
+            let plan = *plan;
             let bound = plan.bound;
             ignore_soft(face3::notify(
                 b,
@@ -2527,10 +2528,10 @@ fn try_split_hairpin(
         }
         // Certify the read-only preconditions before taking a full B-rep snapshot and running
         // local checks: on non-hairpin 3-edge faces `certify_split_hairpin` rejects immediately.
-        let plan_as_found = if !tried_as_found {
-            coincident_edges::certify_split_hairpin(k, b, face, &sides)?
-        } else {
+        let plan_as_found = if tried_as_found {
             None
+        } else {
+            coincident_edges::certify_split_hairpin(k, b, face, &sides)?
         };
         let reend_for_snap = if snap {
             plan_reend_vertex_group(k, b, v_mid, None, p_snap, &[])?

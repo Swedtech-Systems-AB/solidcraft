@@ -130,7 +130,7 @@ pub fn complete_periodic_seams_noted(
             .chain(record.vertices.iter().map(|v| v.tolerance))
             .fold(record.tolerance, f64::min);
         let body_zone_tol = if body_tol.is_finite() && body_tol > 0.0 {
-            Some(0.5 * body_tol)
+            Some(solidcore::curve::from_parameters::zone_tolerance(body_tol))
         } else {
             None
         };
@@ -179,10 +179,12 @@ pub fn complete_periodic_seams_noted(
         };
         let needs_edit: Vec<bool> = if targets.len() >= 2 && !solidcore::works_alone(&kernel) {
             solidcore::work_out_beside(&kernel, targets.len(), |_, idx| {
-                targets.get(idx).copied().is_none_or(&check_target)
+                targets.get(idx).copied().is_none_or(check_target)
             })
-            .map(|res| res.into_iter().map(|r| r.uncounted()).collect())
-            .unwrap_or_else(|| targets.iter().copied().map(check_target).collect())
+            .map_or_else(
+                || targets.iter().copied().map(check_target).collect(),
+                |res| res.into_iter().map(solidcore::Beside::uncounted).collect(),
+            )
         } else {
             targets.iter().copied().map(check_target).collect()
         };

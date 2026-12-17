@@ -531,6 +531,7 @@ pub(crate) fn validate_pointers_traced(
     // reads. So the second pass would find nothing this one missed, as on a face checked on
     // the body itself.
     let mut standing: Option<Brep> = None;
+    let stamps_before_faces = b.write_stamps();
     for &f in &faces {
         // (not upstream) cooperative cancellation once per face: checking a face's trim
         // evaluates its curves and surface (solidcore#3247)
@@ -552,18 +553,27 @@ pub(crate) fn validate_pointers_traced(
             })
         };
         let reports_before = r.array.as_ref().map_or(0, |a| a.len());
+        let stamps_before = on.as_deref().map(Brep::write_stamps);
         let checked = match on {
-            Some(on) => crate::topology::trimming_tools::check_face(
-                k,
-                on,
-                f,
-                tol,
-                r.array.as_deref_mut(),
-                walk,
-            ),
-            None => Ok(()),
+            Some(on) => {
+                let res = crate::topology::trimming_tools::check_face(
+                    k,
+                    on,
+                    f,
+                    tol,
+                    r.array.as_deref_mut(),
+                    walk,
+                );
+                let mutated = stamps_before.is_some_and(|s| s != on.write_stamps());
+                (res, mutated)
+            }
+            None => (Ok(()), false),
         };
-        if checked.is_err() || r.array.as_ref().map_or(0, |a| a.len()) > reports_before {
+        let (checked, mutated) = checked;
+        if checked.is_err()
+            || mutated
+            || r.array.as_ref().map_or(0, |a| a.len()) > reports_before
+        {
             crate::geom::check_memo::mark_pointer_face_dirty(k, f);
         }
         if let Err(e) = checked {
@@ -767,7 +777,8 @@ pub(crate) fn validate_pointers_traced(
             r.check(b, 111, mated, EntityRef::Loopuse(lu))?;
         }
     }
-    check_edges(k, b, &mut r, &cache, keys, repair_ends)?;
+    let edges_unmutated = b.write_stamps() == stamps_before_faces;
+    check_edges(k, b, &mut r, &cache, keys, repair_ends, edges_unmutated)?;
     check_vertices(b, &mut r)?;
     for region in p1::regions(b, None)? {
         for &s in &b.region(region)?.shells {
@@ -919,6 +930,7 @@ fn check_edges(
     cache: &Lists,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     repair_ends: bool,
+    record_clean: bool,
 ) -> Result<()> {
     let edges = p1::edges(b, None)?;
     let mut prechecked: BTreeMap<EdgeId, (bool, bool)> = BTreeMap::new();
@@ -1126,7 +1138,7 @@ fn check_edges(
             }
         }
     }
-    if !repair_ends {
+    if !repair_ends && record_clean {
         crate::geom::check_memo::mark_pointer_edges_completed(k);
     }
     Ok(())

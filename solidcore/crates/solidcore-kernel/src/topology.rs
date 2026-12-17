@@ -3466,7 +3466,7 @@ mod tests {
             },
             |res| matches!(res, Ok(true)),
         );
-        assert_eq!(r.unwrap(), false);
+        assert!(!r.unwrap());
         assert_eq!(summary(&b), before);
         assert_eq!(
             b.face(f0).unwrap().surface.as_ref().unwrap().owner(),

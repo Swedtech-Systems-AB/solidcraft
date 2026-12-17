@@ -25,6 +25,9 @@ use solidcore::mass::integrator::properties::{
 };
 pub use solidcore::prism::measure::FaceRun;
 pub use solidcore::prism::measure::StraightBy;
+
+/// Axis-aligned tight bounding box `(min, max)` in mm.
+pub type TightBounds = ([f64; 3], [f64; 3]);
 use solidcore::query::api_queries::{
     self as q, brep_bounding_box, brep_is_manifold_solid, brep_material_census,
     edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
@@ -1032,7 +1035,7 @@ impl Body {
     pub fn mass_properties_with_bounds(
         &self,
         relative_accuracy: f64,
-    ) -> Result<(MassPropertiesEstimate, Option<([f64; 3], [f64; 3])>)> {
+    ) -> Result<(MassPropertiesEstimate, Option<TightBounds>)> {
         let request = MassPropertyRequest::centroidal();
         let (r, bbox) = read_else_make(
             "mass_properties",

@@ -424,7 +424,7 @@ fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
     const HEAVY_FACES: usize = 500;
     let (mut heavy, mut light): (Vec<&crate::Body>, Vec<&crate::Body>) =
         to_measure.into_iter().partition(|b| b.face_count() >= HEAVY_FACES);
-    heavy.sort_by(|a, b| b.face_count().cmp(&a.face_count()));
+    heavy.sort_by_key(|a| std::cmp::Reverse(a.face_count()));
     for body in heavy {
         if until.cancelled() {
             return;
@@ -440,7 +440,7 @@ fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
     if light.is_empty() || until.cancelled() {
         return;
     }
-    light.sort_by(|a, b| b.face_count().cmp(&a.face_count()));
+    light.sort_by_key(|a| std::cmp::Reverse(a.face_count()));
     let results = crate::watch::watching(until.clone(), || crate::measure_mass_many(&light));
     for (body, res) in light.into_iter().zip(results) {
         if until.cancelled() {

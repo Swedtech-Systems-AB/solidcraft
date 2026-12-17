@@ -1103,6 +1103,7 @@ fn fails_spacing_tests(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<bool> {
 /// Returns the edges and vertices lowered, `None` where nothing changed.
 fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usize, usize)>> {
     use crate::topology::brep::p1 as brep1;
+    const BAND_LOW: f64 = 0.99;
     let zone = k.tolerances.zone_tol_3d;
     let body_old = b.tolerance();
     if !body_old.is_finite() || !zone.is_finite() || zone <= 0.0 || body_old <= zone {
@@ -1128,7 +1129,6 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
     // whose final width `new_e` still violates that band makes `lower_to_widths` mathematically
     // guaranteed to return `Ok(None)`, so test those blocking edges first before certifying the
     // rest of the body.
-    const BAND_LOW: f64 = 0.99;
     let band_div = BAND_LOW * LARGE_SMALL_SIZE_RATIO;
     let mut narrowest_old = f64::INFINITY;
     for &e in &edges {
@@ -1227,9 +1227,9 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
                 }
             }
         } else {
-            for (idx, &(_, e, old, needed)) in need_gap.iter().enumerate() {
+            for (slot, &(_, e, old, needed)) in gaps.iter_mut().zip(&need_gap) {
                 k.check_cancelled(OP)?;
-                gaps[idx] = super::heal_data::p2::certified_edge_face_gap_capped(
+                *slot = super::heal_data::p2::certified_edge_face_gap_capped(
                     k,
                     b,
                     e,
@@ -1239,9 +1239,9 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
             }
         }
     } else {
-        for (idx, &(_, e, old, needed)) in need_gap.iter().enumerate() {
+        for (slot, &(_, e, old, needed)) in gaps.iter_mut().zip(&need_gap) {
             k.check_cancelled(OP)?;
-            gaps[idx] = super::heal_data::p2::certified_edge_face_gap_capped(
+            *slot = super::heal_data::p2::certified_edge_face_gap_capped(
                 k,
                 b,
                 e,
@@ -1252,7 +1252,9 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
     }
     let mut gap_by_pos: Vec<Option<f64>> = vec![None; edge_geom.len()];
     for (&(pos, _, _, _), &g) in need_gap.iter().zip(&gaps) {
-        gap_by_pos[pos] = g;
+        if let Some(slot) = gap_by_pos.get_mut(pos) {
+            *slot = g;
+        }
     }
     for ((idx, _e, old, needed), gap) in edge_geom.into_iter().zip(gap_by_pos) {
         let proved = match (needed, gap) {
@@ -1388,13 +1390,6 @@ pub(super) fn tighten_wide_edges(
     b: &mut Brep,
     candidates: impl IntoIterator<Item = EdgeId>,
 ) -> Result<(usize, usize)> {
-    // Neither a tolerance change nor a gap cache reset changes any list or owner.
-    // Share their index across candidates, never a check result or a gap measurement.
-    let index = crate::topology::brep::validation::LocalIndex::default();
-    let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
-    let mut ends = BTreeMap::new();
-    let mut tightened_edges = 0;
-
     // Pre-screen candidates serially (computing vertex/trim needs, which depend on fixed
     // geometry and body/face tolerances, never on other edges' tolerances), then evaluate the
     // read-only `certified_edge_face_gap_capped` bounds in parallel across workers before
@@ -1410,6 +1405,13 @@ pub(super) fn tighten_wide_edges(
             err: SolidError,
         },
     }
+    // Neither a tolerance change nor a gap cache reset changes any list or owner.
+    // Share their index across candidates, never a check result or a gap measurement.
+    let index = crate::topology::brep::validation::LocalIndex::default();
+    let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    let mut ends = BTreeMap::new();
+    let mut tightened_edges = 0;
+
     let wide_candidates: Vec<EdgeId> = candidates
         .into_iter()
         .filter(|&e| {
@@ -1563,7 +1565,6 @@ pub(super) fn tighten_wide_edges(
 /// # Errors
 ///
 /// Those of the enclosures (the kernel's unported and cancelled statuses).
-#[allow(dead_code)]
 pub(super) fn certified_edge_width(
     k: &Kernel,
     b: &mut Brep,
@@ -1637,13 +1638,12 @@ fn precompute_trim_gaps(
         let mut all_trims = true;
         for &eu in &edge.edgeuses {
             match eu1::is_loop_edgeuse(b, eu) {
-                Ok(true) => match eu1::uv_trim_curve(b, eu) {
-                    Ok((Some(_), _)) => {}
-                    _ => {
+                Ok(true) => {
+                    if !matches!(eu1::uv_trim_curve(b, eu), Ok((Some(_), _))) {
                         all_trims = false;
                         break;
                     }
-                },
+                }
                 Ok(false) => {}
                 Err(_) => {
                     all_trims = false;

@@ -127,8 +127,8 @@ pub(super) fn vertex(
     v: VertexId,
     pre: Option<Result<VertexReadonly>>,
 ) -> Result<bool> {
-    let pre = pre.and_then(Result::ok);
     const C: i64 = class::VERTEX;
+    let pre = pre.and_then(Result::ok);
     let this = EntityRef::Vertex(v);
     let mut rtn = true;
 
@@ -144,9 +144,7 @@ pub(super) fn vertex(
 
     // 1: Vertex location must meet its faces within its local tolerance;
     // the check runs at every level, its report is level 2
-    let (located, max_gap) = if !geo {
-        (true, 0.0)
-    } else if pre.as_ref().is_some_and(|p| p.test1_proven) {
+    let (located, max_gap) = if !geo || pre.as_ref().is_some_and(|p| p.test1_proven) {
         (true, 0.0)
     } else {
         seams::assert_test_vertex1_certified(k, b, v, &mut cx.net_gaps)?

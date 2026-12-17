@@ -3436,17 +3436,25 @@ pub(crate) struct CurveFaceGapMemo {
     within_order: std::collections::VecDeque<crate::geom::content::ContentId>,
 }
 
+enum CappedGapLookup {
+    Miss,
+    Hit(Option<f64>),
+}
+
 impl CurveFaceGapMemo {
     fn get_capped(
         &self,
         key: crate::geom::content::ContentId,
         cap: Option<f64>,
-    ) -> Option<Option<f64>> {
-        match *self.capped.get(&key)? {
-            CachedCappedGap::Exact(v) => Some(v),
+    ) -> CappedGapLookup {
+        let Some(&entry) = self.capped.get(&key) else {
+            return CappedGapLookup::Miss;
+        };
+        match entry {
+            CachedCappedGap::Exact(v) => CappedGapLookup::Hit(v),
             CachedCappedGap::Capped { cap: c0, bound } => match cap {
-                Some(c) if c.is_finite() && c >= c0 => Some(Some(bound)),
-                _ => None,
+                Some(c) if c.is_finite() && c >= c0 => CappedGapLookup::Hit(Some(bound)),
+                _ => CappedGapLookup::Miss,
             },
         }
     }
@@ -3583,7 +3591,7 @@ pub fn curve_face_gap_bound_capped(
         curve,
         range,
         floor,
-        0x43_4647_01,
+        0x4346_4701,
     )
     .map(|d| d.finish());
     if let Some(key) = memo_key {
@@ -3593,7 +3601,7 @@ pub fn curve_face_gap_bound_capped(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_capped(key, cap);
-        if let Some(ans) = hit {
+        if let CappedGapLookup::Hit(ans) = hit {
             k.check_cancelled(OP)?;
             return Ok(ans);
         }
@@ -4022,7 +4030,7 @@ pub fn curve_face_gap_bound_within_counted(
                 curve,
                 range,
                 floor,
-                0x43_4647_02,
+                0x4346_4702,
             )?;
             d.f64(enough);
             d.f64(over);
@@ -16247,8 +16255,10 @@ mod tests {
 
     #[test]
     fn curve_face_gap_memo_matches_uncached_bit_for_bit() {
-        let mut k_uncached = Kernel::default();
-        k_uncached.memoize_curve_caches = false;
+        let k_uncached = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
         let mut k_cached = Kernel::default();
         let b = crate::primitive::api_primitives::create_box(
             &mut k_cached,
