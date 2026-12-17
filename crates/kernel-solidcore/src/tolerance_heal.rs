@@ -144,6 +144,7 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
 
 /// [`heal_given_check`], run.
 fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, ToleranceHeal)>> {
+    let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(None);
     };
@@ -170,8 +171,14 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
         log::debug!(target: "repair", "tolerance heal not kept: no check of the body decided it");
         return Ok(None);
     };
+    // Release `healed.body` (never read after `to_record`) and any transient `ops` form on `body`
+    // before building `out` and running SMLib's check, avoiding 3+ full B-reps live at once.
+    let solidcore_ops::heal::HealedBody { body: healed_ops, record, face_source } = healed;
+    drop(healed_ops);
+    drop(form);
+    body.release_kernel_forms_since(before_forms);
     // the healed part keeps the part's sticky veto on regularizing its faces
-    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
     // The body kept is SMLib's of the healed record, not the body solidcore-ops checked: it
     // stands only on its own check.
     if let Some(refused) = out.smlib_refusal() {
@@ -221,7 +228,7 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
         cut_pieces: report.cut_pieces,
         largest_bound: report.largest_bound,
         failed: [before.failures, check.as_ref().map_or(0, |c| c.failures)],
-        face_source: healed.face_source,
+        face_source,
         check,
     };
     Ok(Some((out, heal)))
@@ -304,6 +311,7 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
 
 /// [`heal_curve_cusps_given_check`], run.
 fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, CurveCuspHeal)>> {
+    let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(None);
     };
@@ -327,7 +335,11 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         log::debug!(target: "repair", "curve cusp heal not kept: no check decided it");
         return Ok(None);
     };
-    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    let solidcore_ops::heal::HealedBody { body: healed_ops, record, face_source } = healed;
+    drop(healed_ops);
+    drop(form);
+    body.release_kernel_forms_since(before_forms);
+    let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "curve cusp heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
@@ -368,7 +380,7 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         healed_trims: report.healed_trims,
         largest_gap: report.largest_gap,
         failed: [before.failures, check.as_ref().map_or(0, |c| c.failures)],
-        face_source: healed.face_source,
+        face_source,
         check,
     };
     Ok(Some((out, cusp_heal)))
@@ -475,6 +487,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
 /// [`repair_bad_gaps`], ignoring test numbers in `exempt` when judging SMLib's check of `body`
 /// and the repaired result (used after sewing, where tolerance-bound tests are exempted).
 pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&CheckFailure>, exempt: &[u32]) -> Result<GapRepairOutcome> {
+    let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(GapRepairOutcome::Unchanged { refused: Vec::new() });
     };
@@ -511,7 +524,11 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         log::debug!(target: "repair", "bad-gap repair not kept: no check of the body decided it");
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     };
-    let out = Body::from_record(repaired.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    let solidcore_ops::heal::HealedBody { body: repaired_ops, record, face_source } = repaired;
+    drop(repaired_ops);
+    drop(form);
+    body.release_kernel_forms_since(before_forms);
+    let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib refuses the repaired body: {}", refused.why);
         if report.refused.is_empty() {
@@ -599,7 +616,7 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         failed: [before_failures, raw_check.as_ref().map_or(0, |c| c.failures)],
         check: raw_check,
     };
-    Ok(GapRepairOutcome::Healed(Box::new(out), gap_repair, repaired.face_source))
+    Ok(GapRepairOutcome::Healed(Box::new(out), gap_repair, face_source))
 }
 
 /// What [`heal_periodic_seams`] did.
@@ -686,6 +703,7 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Seam
     {
         return Ok(SeamHealOutcome::Unchanged);
     }
+    let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(SeamHealOutcome::Unchanged);
     };
@@ -715,7 +733,11 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Seam
         log::debug!(target: "repair", "periodic-seam heal not kept: no check of the body decided it");
         return Ok(SeamHealOutcome::Unchanged);
     };
-    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    let solidcore_ops::heal::HealedBody { body: healed_ops, record, face_source } = healed;
+    drop(healed_ops);
+    drop(form);
+    body.release_kernel_forms_since(before_forms);
+    let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "periodic-seam heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(SeamHealOutcome::Unchanged);
@@ -759,7 +781,7 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Seam
         opened_analytics: report.opened_analytics,
         split_seams: report.split_seams,
         failed: [before_failures, check.as_ref().map_or(0, |c| c.failures)],
-        face_source: healed.face_source,
+        face_source,
         check,
     };
     Ok(SeamHealOutcome::Healed(Box::new(out), seam_heal))

@@ -620,9 +620,10 @@ pub(crate) fn check_local_indexed(
             k.check_cancelled(OP)?;
             ok &= edge::edge(k, b, &mut cx, e, pre_edges.remove(&e))?;
         }
+        let mut pre_vertices = vertex::precompute_vertices_readonly(k, b, &vertex_list, &cx)?;
         for v in vertex_list {
             k.check_cancelled(OP)?;
-            ok &= vertex::vertex(k, b, &mut cx, v)?;
+            ok &= vertex::vertex(k, b, &mut cx, v, pre_vertices.remove(&v))?;
         }
         Ok(BrepCheck {
             pointers: PointerCheck::Passed,
@@ -2416,5 +2417,62 @@ mod tests {
             assert_eq!(a.owner_type, c.owner_type);
             assert_eq!(a.owner, c.owner);
         }
+    }
+
+    #[test]
+    fn parallel_vertex_and_face_precompute_matches_serial() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p3::merge_brep;
+
+        // Build a 3-box body (18 faces, 24 vertices) so both face (>= 4) and vertex (>= 16)
+        // parallel precompute paths trigger and are compared against uncached serial execution.
+        let mut k_build = Kernel::default();
+        let mut b = create_box(&mut k_build, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let b2 = create_box(&mut k_build, Point3::new(20.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let b3 = create_box(&mut k_build, Point3::new(40.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let mut state = crate::topology::brep::p2::ArenaNotifyState::default();
+        let mut env = state.env(None);
+        merge_brep(
+            &mut k_build,
+            &mut env,
+            &mut b,
+            &b2,
+            &crate::topology::loopuse::notify_ref,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        merge_brep(
+            &mut k_build,
+            &mut env,
+            &mut b,
+            &b3,
+            &crate::topology::loopuse::notify_ref,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(b.vertex_list().len() >= 16);
+        assert!(b.face_list().len() >= 16);
+
+        let mut k_par = Kernel::default();
+        let mut b_par = b.clone_standing_for_self().unwrap();
+        let par =
+            check_brep_scoped(&mut k_par, &mut b_par, CheckLevel::Level2, ValidityScope::Body)
+                .unwrap();
+
+        let mut k_ser = Kernel::default();
+        k_ser.memoize_curve_caches = false;
+        let mut b_ser = b.clone_standing_for_self().unwrap();
+        let ser =
+            check_brep_scoped(&mut k_ser, &mut b_ser, CheckLevel::Level2, ValidityScope::Body)
+                .unwrap();
+
+        assert_eq!(par.pointers.is_passed(), ser.pointers.is_passed());
+        assert_eq!(par.assert_valid, ser.assert_valid);
+        assert_eq!(par.reports.len(), ser.reports.len());
     }
 }

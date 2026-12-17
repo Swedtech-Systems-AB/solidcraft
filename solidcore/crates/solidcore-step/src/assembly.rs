@@ -108,10 +108,27 @@ pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SM
 /// made with; a curve, pcurve or surface that does not evaluate is the record check's to name.
 /// The edges whose gaps these are are named in the body's note already (`raised_edges`).
 fn cover_use_ends(brep: &mut Brep, stated: f64) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let workers = {
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        let env_cap = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&k| k > 0)
+            .unwrap_or(4);
+        avail.min(env_cap).min(4)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let workers = 1usize;
+    cover_use_ends_with_workers(brep, stated, workers);
+}
+
+fn cover_use_ends_with_workers(brep: &mut Brep, stated: f64, workers: usize) {
     let curves: Vec<Option<CurveEval>> = brep.edges.iter().map(|e| CurveEval::new(e.parameters()).ok()).collect();
-    let mut need = vec![0.0f64; brep.vertices.len()];
+    let n_verts = brep.vertices.len();
+    let mut need = vec![0.0f64; n_verts];
     // Each vertex's distance to the nearest vertex it shares an edge with.
-    let mut apart = vec![f64::INFINITY; brep.vertices.len()];
+    let mut apart = vec![f64::INFINITY; n_verts];
     for e in &brep.edges {
         let [a, b] = e.vertices;
         if a == b {
@@ -125,34 +142,81 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
             }
         }
     }
-    for face in &brep.faces {
-        let Ok(surface) = SurfaceEval::new(face.parameters()) else { continue };
-        for l in &face.loops {
-            let Loop::Edges { edges } = l else { continue };
-            for u in edges {
-                let (Some(edge), Some(Some(curve))) = (brep.edges.get(u.edge as usize), curves.get(u.edge as usize)) else { continue };
-                for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
-                    let (Some(x), Some(end)) = (brep.vertices.get(v as usize), curve.point(t)) else { continue };
-                    let p = v3(x.point);
-                    let gap = end.dist(p);
-                    let mut cover = vertex_cover(gap, stated);
-                    if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
-                        let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
-                        cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
-                        // The least record tolerance the check takes for the gap from the curve's
-                        // end: the kernel's zone is half of it.
-                        let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
-                        let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
-                        if least <= edge_gap {
-                            cover = cover.max(least);
+    let scan_faces = |faces: &[Face], local_need: &mut [f64]| {
+        for face in faces {
+            let Ok(surface) = SurfaceEval::new(face.parameters()) else { continue };
+            for l in &face.loops {
+                let Loop::Edges { edges } = l else { continue };
+                for u in edges {
+                    let (Some(edge), Some(Some(curve))) = (brep.edges.get(u.edge as usize), curves.get(u.edge as usize)) else { continue };
+                    for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
+                        let (Some(x), Some(end)) = (brep.vertices.get(v as usize), curve.point(t)) else { continue };
+                        let p = v3(x.point);
+                        let gap = end.dist(p);
+                        let mut cover = vertex_cover(gap, stated);
+                        if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
+                            let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
+                            cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
+                            // The least record tolerance the check takes for the gap from the curve's
+                            // end: the kernel's zone is half of it.
+                            let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
+                            let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
+                            if least <= edge_gap {
+                                cover = cover.max(least);
+                            }
                         }
-                    }
-                    if let Some(n) = need.get_mut(v as usize) {
-                        *n = n.max(cover);
+                        if let Some(n) = local_need.get_mut(v as usize) {
+                            *n = n.max(cover);
+                        }
                     }
                 }
             }
         }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if brep.faces.len() >= 16 && workers > 1 {
+            let chunk = brep.faces.len().div_ceil(workers);
+            let mut partials: Vec<Vec<f64>> = Vec::with_capacity(workers);
+            std::thread::scope(|scope| {
+                let mut chunks = brep.faces.chunks(chunk);
+                let first = chunks.next().unwrap_or(&[]);
+                let mut handles = Vec::new();
+                for slice in chunks {
+                    let h = std::thread::Builder::new()
+                        .name("step-cover-ends".to_owned())
+                        .stack_size(8 << 20)
+                        .spawn_scoped(scope, move || {
+                            let mut local = vec![0.0f64; n_verts];
+                            scan_faces(slice, &mut local);
+                            local
+                        })
+                        .ok();
+                    if let Some(h) = h {
+                        handles.push(h);
+                    } else {
+                        scan_faces(slice, &mut need);
+                    }
+                }
+                scan_faces(first, &mut need);
+                for h in handles {
+                    if let Ok(local) = h.join() {
+                        partials.push(local);
+                    }
+                }
+            });
+            for local in partials {
+                for (dst, src) in need.iter_mut().zip(local) {
+                    *dst = dst.max(src);
+                }
+            }
+        } else {
+            scan_faces(&brep.faces, &mut need);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        scan_faces(&brep.faces, &mut need);
     }
     let limit = MAX_TOLERANCE.min(VERTEX_GROWTH_RATIO * brep.tolerance);
     for ((x, cover), apart) in brep.vertices.iter_mut().zip(need).zip(apart) {
@@ -3088,8 +3152,8 @@ impl<'t> Assembly<'t> {
                     }
                 }
                 for (v, tol) in before_verts {
-                    if let Some(vx) = self.vertices.get(v as usize)
-                        && vx.tolerance != tol
+                    if let Some(vt) = self.vertices.get(v as usize)
+                        && vt.tolerance != tol
                         && let Some(d) = vert_dirty.get_mut(v as usize)
                     {
                         *d = true;

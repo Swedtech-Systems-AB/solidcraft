@@ -1086,10 +1086,11 @@ fn sub_topology(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
         }
         rtn &= ok;
     }
+    let mut pre_vertices = vertex::precompute_vertices_readonly(k, b, &vertices, cx)?;
     for v in vertices {
         k.check_cancelled(OP)?;
         let before_reports = cx.rep.array.as_ref().map_or(0, |a| a.len());
-        let ok = vertex::vertex(k, b, cx, v)?;
+        let ok = vertex::vertex(k, b, cx, v, pre_vertices.remove(&v))?;
         if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
             crate::geom::check_memo::mark_vertex_dirty(k, v);
         }

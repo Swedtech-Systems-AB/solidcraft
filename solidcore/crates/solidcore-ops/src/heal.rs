@@ -603,19 +603,18 @@ pub fn repair_bad_gaps(
         }
     }
     let made = run_on("repair_bad_gaps", &[("brep", body)], |k| {
-        let (mut a, mut expect_copy, copies) = {
+        let expect = Expect::of_readonly_unless_held(k, body, None)?;
+        let (mut a, copies) = {
             let g = body.lock();
             let (a, map) = brep_copy_mapped(k, &g)?;
-            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
             let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
                 EntityRef::Face(f) => Some(f),
                 _ => None,
             }) else {
                 return Ok(Err(Error::Exception));
             };
-            (a, expect_copy, copies)
+            (a, copies)
         };
-        let expect = Expect::of(k, &mut expect_copy)?;
         let healed = match edit_brep(k, &mut a, |k, b, scope| {
             heal_bad_gaps(k, b, scope.env, max_gap)
         }) {

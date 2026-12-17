@@ -1004,9 +1004,6 @@ pub fn calc_max_edge_face_gap(
     eu: EdgeuseId,
     cache: bool,
 ) -> Result<EdgeFaceGap> {
-    // init output
-    let out = EdgeFaceGap::new();
-
     // Get Mate (Mates share the same gaps)
     let mate_eu = mate(b, eu)?;
 
@@ -1017,6 +1014,31 @@ pub fn calc_max_edge_face_gap(
             b.edgeuse_mut(m)?.max_edge_face_gap.reset();
         }
     }
+
+    let gap = calc_max_edge_face_gap_readonly(k, b, eu)?;
+    if cache && gap.is_init() {
+        b.edgeuse_mut(eu)?.max_edge_face_gap = gap;
+        // keep Mate gaps current
+        if let Some(m) = mate_eu {
+            let r = b.edgeuse_mut(m)?;
+            r.max_edge_face_gap = gap;
+            r.max_edge_face_gap.set_edgeuse(Some(m));
+        }
+    }
+
+    // all done
+    Ok(gap)
+}
+
+/// Read-only form of [`calc_max_edge_face_gap`] (`cache = false`) that does not require
+/// `&mut Brep`, shared by [`calc_max_edge_face_gap`] and parallel prewarming in
+/// `topology::edgeuse::p3`.
+pub(crate) fn calc_max_edge_face_gap_readonly(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+) -> Result<EdgeFaceGap> {
+    let out = EdgeFaceGap::new();
 
     // no work - no VertexEdge Gap
     if !has_edge_face_gap(b, eu)? {
@@ -1034,40 +1056,19 @@ pub fn calc_max_edge_face_gap(
         ));
     }
     if let Some(rail) = blend_rail_gap(k, b, eu)? {
-        let gap = EdgeFaceGap {
+        return Ok(EdgeFaceGap {
             gap_3d: rail.gap_3d,
             edgeuse: Some(eu),
             edge_t: rail.edge_t,
             face_uv: rail.face_uv,
-        };
-        if cache {
-            b.edgeuse_mut(eu)?.max_edge_face_gap = gap;
-            if let Some(m) = mate_eu {
-                let r = b.edgeuse_mut(m)?;
-                r.max_edge_face_gap = gap;
-                r.max_edge_face_gap.set_edgeuse(Some(m));
-            }
-        }
-        return Ok(gap);
+        });
     }
 
     let (edge_t, face_uv) = sample_max_edge_face_gap_at(k, b, eu)?;
 
     // set Edge/Face gap - assigns m_pEdgeuse, m_dEdgeT and m_sFaceUV and computes the
     // gap
-    let gap = EdgeFaceGap::with(k, b, Some(eu), edge_t, Some(face_uv))?;
-    if cache {
-        b.edgeuse_mut(eu)?.max_edge_face_gap = gap;
-        // keep Mate gaps current
-        if let Some(m) = mate_eu {
-            let r = b.edgeuse_mut(m)?;
-            r.max_edge_face_gap = gap;
-            r.max_edge_face_gap.set_edgeuse(Some(m));
-        }
-    }
-
-    // all done
-    Ok(gap)
+    EdgeFaceGap::with_readonly(k, b, Some(eu), edge_t, Some(face_uv))
 }
 
 /// Computes (and memoizes in `k.caches.fit_gap_memo`) the worst sampled `(edge_t, face_uv)`
