@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport, ObjectKey};
 use solidcore::geom::tol::ANG_TOL_DEG;
 use solidcore::topology::brep::validation::{
-    check_brep_local, check_brep_scoped, edge_of_report_key, BrepCheck,
+    check_brep_local, check_brep_scoped_discarding, edge_of_report_key, BrepCheck,
     CheckLevel as KernelCheckLevel,
 };
 
@@ -144,7 +144,7 @@ impl Body {
             if !unknown && lv.code() > 0 {
                 take_blend_gaps_side_by_side(k, b, lv, scope);
             }
-            let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
+            let checked = answer(unknown, || check_brep_scoped_discarding(k, b, lv, scope))?;
             if let Ok(c) = &checked {
                 if c.failures().next().is_some() {
                     let originals = self.lock().edge_list().to_vec();
@@ -211,7 +211,8 @@ impl Body {
             if trusted {
                 copy.set_validate_only(true);
             }
-            let check = check_brep_scoped(k, copy, KernelCheckLevel::Level2, ValidityScope::Body)?;
+            let check =
+                check_brep_scoped_discarding(k, copy, KernelCheckLevel::Level2, ValidityScope::Body)?;
             let Some(edge) = check.tight_uv_trim_edge(copy) else {
                 return Ok(None);
             };

@@ -3975,9 +3975,17 @@ fn keep_trim_covered(
     // (an edit that left the trim as it was, its tolerance not lowered, uncovers nothing: the
     // trim covered before is the trim now; the corners of a body whose trims already meet
     // there are most of them, each a deep bisection of a trim just within its tolerance)
-    if tolerance >= before.tolerance
-        && format!("{:?}", held_curve(b, holder)?.kind()) == format!("{:?}", before.trim.kind())
-    {
+    let unchanged = tolerance >= before.tolerance && {
+        let now = held_curve(b, holder)?;
+        match (
+            crate::geom::content::content_id(now),
+            crate::geom::content::content_id(&before.trim),
+        ) {
+            (Some(a), Some(c)) => a == c,
+            _ => format!("{:?}", now.kind()) == format!("{:?}", before.trim.kind()),
+        }
+    };
+    if unchanged {
         return Ok(());
     }
     // "Certify geometry" off (`Kernel::uncertified`): an edited trim whose sampled distance from

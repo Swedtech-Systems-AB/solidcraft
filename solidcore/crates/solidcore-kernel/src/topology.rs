@@ -767,23 +767,82 @@ pub struct Brep {
     heal_undo: Stamped<Option<Box<HealUndo>>>,
 }
 
-/// Original records, once per id, for topology-preserving tolerance and trim repairs.
-/// Validation itself can write gap caches and curves, so begin recording before the first
-/// check, including the neighbours it visits. Use the same exact geometry copies as a full
-/// snapshot: ordinary clones lose the curve and surface owners.
-#[derive(Debug, Default)]
+/// Original records, once per id, for topology-preserving local repairs and cache-populating
+/// reads. Validation and queries can write gap caches, lazy UV trims and surface caches, so
+/// begin recording before the first check, including the neighbours it visits. Use the same
+/// exact geometry copies as a full snapshot: ordinary clones lose the curve and surface owners.
+#[derive(Debug)]
 struct HealUndo {
     faces: std::collections::BTreeMap<FaceId, Face>,
     edges: std::collections::BTreeMap<EdgeId, Edge>,
     vertices: std::collections::BTreeMap<VertexId, Vertex>,
+    loops: std::collections::BTreeMap<LoopId, Loop>,
+    faceuses: std::collections::BTreeMap<FaceuseId, Faceuse>,
+    loopuses: std::collections::BTreeMap<LoopuseId, Loopuse>,
     edgeuses: std::collections::BTreeMap<EdgeuseId, Edgeuse>,
     vertexuses: std::collections::BTreeMap<VertexuseId, Vertexuse>,
+    shells: std::collections::BTreeMap<ShellId, Shell>,
+    regions: std::collections::BTreeMap<RegionId, Region>,
+    tolerance: f64,
+    validate_only: bool,
+    editing_enabled: bool,
+    locked_bounding_box: Option<Extent3d>,
+    key: ObjectKey,
+    deleted_surfaces_len: usize,
+    surface_owner_cleared: Vec<FaceId>,
+    trim_cover_raises: Option<TrimCoverRaises>,
+    geometry_owner_keys: Option<std::collections::BTreeMap<EntityRef, crate::geom::object::ObjectRef>>,
+    attributes: Option<AttributeStore>,
 }
 
 impl HealUndo {
+    fn begin(b: &Brep) -> Self {
+        Self {
+            faces: std::collections::BTreeMap::new(),
+            edges: std::collections::BTreeMap::new(),
+            vertices: std::collections::BTreeMap::new(),
+            loops: std::collections::BTreeMap::new(),
+            faceuses: std::collections::BTreeMap::new(),
+            loopuses: std::collections::BTreeMap::new(),
+            edgeuses: std::collections::BTreeMap::new(),
+            vertexuses: std::collections::BTreeMap::new(),
+            shells: std::collections::BTreeMap::new(),
+            regions: std::collections::BTreeMap::new(),
+            tolerance: *b.tolerance,
+            validate_only: *b.validate_only,
+            editing_enabled: *b.editing_enabled,
+            locked_bounding_box: *b.locked_bounding_box,
+            key: *b.key,
+            deleted_surfaces_len: b.deleted_surfaces.len(),
+            surface_owner_cleared: b.surface_owner_cleared.clone(),
+            trim_cover_raises: None,
+            geometry_owner_keys: None,
+            attributes: None,
+        }
+    }
+
     fn restore(self, b: &mut Brep) -> Result<()> {
+        while b.surface_owner_cleared.len() > self.surface_owner_cleared.len() {
+            if let Some(f) = b.surface_owner_cleared.pop() {
+                if !self.faces.contains_key(&f) {
+                    if let Some(s) = b.faces.get(f).and_then(|face| face.surface.as_ref()) {
+                        s.end_owner_cleared(f);
+                    }
+                }
+            }
+        }
+        *b.surface_owner_cleared = self.surface_owner_cleared;
+        for (id, value) in self.shells {
+            *b.shell_mut(id)? = value;
+        }
+        for (id, value) in self.regions {
+            *b.region_mut(id)? = value;
+        }
         for (id, value) in self.faces {
             *b.face_mut(id)? = value;
+        }
+        for (id, value) in self.loops {
+            *b.loop_mut(id)? = value;
         }
         for (id, value) in self.edges {
             *b.edge_mut(id)? = value;
@@ -791,11 +850,34 @@ impl HealUndo {
         for (id, value) in self.vertices {
             *b.vertex_mut(id)? = value;
         }
+        for (id, value) in self.faceuses {
+            *b.faceuse_mut(id)? = value;
+        }
+        for (id, value) in self.loopuses {
+            *b.loopuse_mut(id)? = value;
+        }
         for (id, value) in self.edgeuses {
             *b.edgeuse_mut(id)? = value;
         }
         for (id, value) in self.vertexuses {
             *b.vertexuse_mut(id)? = value;
+        }
+        *b.tolerance = self.tolerance;
+        *b.validate_only = self.validate_only;
+        *b.editing_enabled = self.editing_enabled;
+        *b.locked_bounding_box = self.locked_bounding_box;
+        *b.key = self.key;
+        if b.deleted_surfaces.len() > self.deleted_surfaces_len {
+            b.deleted_surfaces.truncate(self.deleted_surfaces_len);
+        }
+        if let Some(raises) = self.trim_cover_raises {
+            *b.trim_cover_raises = raises;
+        }
+        if let Some(keys) = self.geometry_owner_keys {
+            *b.geometry_owner_keys = keys;
+        }
+        if let Some(attrs) = self.attributes {
+            *b.attributes = attrs;
         }
         Ok(())
     }
@@ -1299,6 +1381,11 @@ impl Brep {
         entity: EntityRef,
         owner: Option<crate::geom::object::ObjectRef>,
     ) {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if log.geometry_owner_keys.is_none() {
+                log.geometry_owner_keys = Some(self.geometry_owner_keys.clone());
+            }
+        }
         match owner {
             Some(owner) => {
                 self.geometry_owner_keys.insert(entity, owner);
@@ -1585,7 +1672,7 @@ impl Brep {
                     "a local repair requires a body outside another repair or trim construction",
             });
         }
-        *self.heal_undo = Some(Box::default());
+        *self.heal_undo = Some(Box::new(HealUndo::begin(self)));
         let result = catch_unwind(AssertUnwindSafe(|| edit(self)));
         let undo = self.heal_undo.take();
         if !matches!(result, Ok(Ok(true))) {
@@ -1596,6 +1683,46 @@ impl Brep {
         match result {
             Ok(answer) => answer,
             Err(panic) => resume_unwind(panic),
+        }
+    }
+
+    /// Runs a topology-preserving `edit` on this B-rep with a local per-record undo log instead
+    /// of cloning the whole B-rep, keeping what it did only when `keep` says so of its result.
+    ///
+    /// Only for edits and cache-populating reads that mutate existing records without creating or
+    /// deleting topology records. Falls back to [`Brep::with_rollback`] when another local
+    /// rollback is already active or a face's surface owner is temporarily cleared.
+    ///
+    /// # Errors
+    ///
+    /// Those of `edit`, or of [`Brep::with_rollback`] when falling back.
+    pub fn with_local_rollback<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Brep) -> Result<T>,
+        keep: impl FnOnce(&Result<T>) -> bool,
+    ) -> Result<T> {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        if self.heal_undo.is_some() || !self.surface_owner_cleared.is_empty() {
+            return self.with_rollback(edit, keep);
+        }
+        *self.heal_undo = Some(Box::new(HealUndo::begin(self)));
+        let result = catch_unwind(AssertUnwindSafe(|| edit(self)));
+        let undo = self.heal_undo.take();
+        match result {
+            Ok(answer) => {
+                if !keep(&answer) {
+                    if let Some(undo) = undo {
+                        undo.restore(self)?;
+                    }
+                }
+                answer
+            }
+            Err(panic) => {
+                if let Some(undo) = undo {
+                    let _ = undo.restore(self);
+                }
+                resume_unwind(panic)
+            }
         }
     }
 
@@ -1869,6 +1996,15 @@ impl Brep {
 
     /// Mutable access to the shell `id`.
     pub fn shell_mut(&mut self, id: ShellId) -> Result<&mut Shell> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.shells.entry(id) {
+                let record = self
+                    .shells
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::shell_mut", id))?;
+                slot.insert(record.clone());
+            }
+        }
         self.shells
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::shell_mut", id))
@@ -1901,6 +2037,15 @@ impl Brep {
 
     /// Mutable access to the loop `id`.
     pub fn loop_mut(&mut self, id: LoopId) -> Result<&mut Loop> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.loops.entry(id) {
+                let record = self
+                    .loops
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::loop_mut", id))?;
+                slot.insert(record.clone());
+            }
+        }
         self.loops
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::loop_mut", id))
@@ -1949,6 +2094,15 @@ impl Brep {
 
     /// Mutable access to the region `id`.
     pub fn region_mut(&mut self, id: RegionId) -> Result<&mut Region> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.regions.entry(id) {
+                let record = self
+                    .regions
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::region_mut", id))?;
+                slot.insert(record.clone());
+            }
+        }
         self.regions
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::region_mut", id))
@@ -1956,6 +2110,15 @@ impl Brep {
 
     /// Mutable access to the face use `id`.
     pub fn faceuse_mut(&mut self, id: FaceuseId) -> Result<&mut Faceuse> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.faceuses.entry(id) {
+                let record = self
+                    .faceuses
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::faceuse_mut", id))?;
+                slot.insert(record.clone());
+            }
+        }
         self.faceuses
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::faceuse_mut", id))
@@ -1963,6 +2126,15 @@ impl Brep {
 
     /// Mutable access to the loop use `id`.
     pub fn loopuse_mut(&mut self, id: LoopuseId) -> Result<&mut Loopuse> {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if let Entry::Vacant(slot) = log.loopuses.entry(id) {
+                let record = self
+                    .loopuses
+                    .get(id)
+                    .ok_or_else(|| not_found("topology::Brep::loopuse_mut", id))?;
+                slot.insert(*record);
+            }
+        }
         self.loopuses
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::loopuse_mut", id))
@@ -2125,6 +2297,11 @@ impl Brep {
     /// B-rep itself).
     pub fn add_attribute(&mut self, e: EntityRef, attribute: Attribute) -> Result<AttributeHandle> {
         let key = self.attributed_key(e, "topology::Brep::add_attribute")?;
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if log.attributes.is_none() {
+                log.attributes = Some(self.attributes.clone());
+            }
+        }
         let h = self.attributes.insert(attribute)?;
         self.attributes.add_attribute(key, h)?;
         Ok(h)
@@ -2139,6 +2316,11 @@ impl Brep {
     /// handle that is not live in this B-rep.
     pub fn attach_attribute(&mut self, e: EntityRef, h: AttributeHandle) -> Result<()> {
         let key = self.attributed_key(e, "topology::Brep::attach_attribute")?;
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if log.attributes.is_none() {
+                log.attributes = Some(self.attributes.clone());
+            }
+        }
         self.attributes.add_attribute(key, h)
     }
 
@@ -2176,6 +2358,11 @@ impl Brep {
     /// [`SolidError::NotFound`] for a dead entity.
     pub fn remove_attribute(&mut self, e: EntityRef, h: AttributeHandle) -> Result<bool> {
         let key = self.attributed_key(e, "topology::Brep::remove_attribute")?;
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if log.attributes.is_none() {
+                log.attributes = Some(self.attributes.clone());
+            }
+        }
         self.attributes.remove_attribute(key, h, false)
     }
 
@@ -2186,6 +2373,11 @@ impl Brep {
     /// [`SolidError::NotFound`] for a dead entity.
     pub fn clear_attributes(&mut self, e: EntityRef) -> Result<()> {
         let key = self.attributed_key(e, "topology::Brep::clear_attributes")?;
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if log.attributes.is_none() {
+                log.attributes = Some(self.attributes.clone());
+            }
+        }
         self.attributes.clear_attributes(key)
     }
 
@@ -2217,6 +2409,11 @@ impl Brep {
     /// Takes the attribute store out, leaving an empty one (for an operation that
     /// renames the objects while it runs).
     pub fn take_attributes(&mut self) -> AttributeStore {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if log.attributes.is_none() {
+                log.attributes = Some(self.attributes.clone());
+            }
+        }
         core::mem::take(&mut self.attributes)
     }
 
@@ -2229,6 +2426,11 @@ impl Brep {
     /// Sets [`Brep::trim_cover_raises`], retaining only entries for entities currently live
     /// in this B-rep.
     pub fn set_trim_cover_raises(&mut self, mut raises: TrimCoverRaises) {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if log.trim_cover_raises.is_none() {
+                log.trim_cover_raises = Some(self.trim_cover_raises.clone());
+            }
+        }
         raises.edges.retain(|&e, _| self.edges.get(e).is_some());
         raises
             .vertices
@@ -2238,6 +2440,11 @@ impl Brep {
 
     /// Replaces the attribute store (keyed by [`loopuse::notify_ref`]).
     pub fn set_attributes(&mut self, attributes: AttributeStore) {
+        if let Some(log) = self.heal_undo.as_deref_mut() {
+            if log.attributes.is_none() {
+                log.attributes = Some(self.attributes.clone());
+            }
+        }
         *self.attributes = attributes;
     }
 
@@ -2598,13 +2805,18 @@ impl Brep {
         use crate::topology::integrity as derive;
         let ids: Vec<EdgeId> = self.edges.ids().collect();
         for e in ids {
-            let has_uses = self.edges.get(e).is_some_and(|r| !r.edgeuses.is_empty());
-            if !has_uses {
+            let Some(cur) = self.edges.get(e) else {
+                continue;
+            };
+            if cur.edgeuses.is_empty() {
                 continue;
             }
+            let prev = cur.vertices;
             if let Ok((Some(start), Some(end))) = edge::start_end_vertices(self, e) {
-                if let Ok(r) = self.edge_mut(e) {
-                    r.vertices = [start, end];
+                if prev != [start, end] {
+                    if let Ok(r) = self.edge_mut(e) {
+                        r.vertices = [start, end];
+                    }
                 }
             }
         }
@@ -2612,12 +2824,18 @@ impl Brep {
         for f in ids {
             let shell = derive::derived_face_shell(self, f);
             let loops = derive::derived_face_loops(self, f);
-            if let Ok(r) = self.face_mut(f) {
-                if let Some(shell) = shell {
-                    r.shell = shell;
-                }
-                if let Some(loops) = loops {
-                    r.loops = loops;
+            let needs_write = self.faces.get(f).is_some_and(|r| {
+                shell.is_some_and(|s| r.shell != s)
+                    || loops.as_ref().is_some_and(|l| r.loops != *l)
+            });
+            if needs_write {
+                if let Ok(r) = self.face_mut(f) {
+                    if let Some(shell) = shell {
+                        r.shell = shell;
+                    }
+                    if let Some(loops) = loops {
+                        r.loops = loops;
+                    }
                 }
             }
         }
@@ -2625,20 +2843,28 @@ impl Brep {
         for l in ids {
             let face = derive::derived_loop_face(self, l);
             let edges = derive::derived_loop_edges(self, l);
-            if let Some(r) = self.loops.get_mut(l) {
-                if let Some(face) = face {
-                    r.face = face;
-                }
-                if let Some(edges) = edges {
-                    r.edges = edges;
+            let needs_write = self.loops.get(l).is_some_and(|r| {
+                face.is_some_and(|f| r.face != f)
+                    || edges.as_ref().is_some_and(|e| r.edges != *e)
+            });
+            if needs_write {
+                if let Ok(r) = self.loop_mut(l) {
+                    if let Some(face) = face {
+                        r.face = face;
+                    }
+                    if let Some(edges) = edges {
+                        r.edges = edges;
+                    }
                 }
             }
         }
         let ids: Vec<ShellId> = self.shells.ids().collect();
         for s in ids {
             if let Some(faces) = derive::derived_shell_faces(self, s) {
-                if let Some(r) = self.shells.get_mut(s) {
-                    r.faces = faces;
+                if self.shells.get(s).is_some_and(|r| r.faces != faces) {
+                    if let Ok(r) = self.shell_mut(s) {
+                        r.faces = faces;
+                    }
                 }
             }
         }
@@ -3185,5 +3411,80 @@ mod tests {
             )
             .unwrap();
         assert_eq!(again, surface_key);
+    }
+
+    #[test]
+    fn with_local_rollback_matches_with_rollback() {
+        let mut k = crate::kernel::Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0)
+                .unwrap();
+        let f0 = b.face_list()[0];
+        let e0 = b.edge_list()[0];
+        let v0 = b.vertex_list()[0];
+        let eu0 = b.edge(e0).unwrap().edgeuses[0];
+        let lu0 = b.faceuse(b.face(f0).unwrap().faceuse.unwrap()).unwrap().loopuses[0];
+        b.set_locked_bounding_box(Some(Extent3d::from_bounds(0.0, 0.0, 0.0, 2.0, 3.0, 4.0)));
+        let summary = |b: &Brep| {
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                b.tolerance(),
+                b.validate_only(),
+                b.editing_enabled(),
+                b.locked_bounding_box(),
+                b.key(),
+                b.faces,
+                b.edges
+                    .iter()
+                    .map(|(_, e)| format!("{e:?}"))
+                    .collect::<Vec<_>>(),
+                b.vertices,
+                b.loopuses,
+                b.deleted_surfaces.len(),
+            )
+        };
+        let before = summary(&b);
+        let surface_owner = b.face(f0).unwrap().surface.as_ref().unwrap().owner();
+
+        // Refused edit restores every mutated record and scalar field.
+        let r: Result<bool> = b.with_local_rollback(
+            |b| {
+                b.set_tolerance(0.25);
+                b.set_validate_only(true);
+                b.set_editing_enabled(true);
+                b.set_locked_bounding_box(None);
+                b.set_key(ObjectKey(999));
+                let old_surf = b.face_mut(f0)?.surface.take();
+                if let Some(s) = old_surf {
+                    b.deleted_surfaces.push(s);
+                }
+                b.edge_mut(e0)?.tolerance = 0.5;
+                b.vertex_mut(v0)?.tolerance = 0.75;
+                b.edgeuse_mut(eu0)?.uv_trim_curve = None;
+                b.loopuse_mut(lu0)?.orientation = OrientType::Opposite;
+                Ok(false)
+            },
+            |res| matches!(res, Ok(true)),
+        );
+        assert_eq!(r.unwrap(), false);
+        assert_eq!(summary(&b), before);
+        assert_eq!(
+            b.face(f0).unwrap().surface.as_ref().unwrap().owner(),
+            surface_owner
+        );
+
+        // Panicking edit also restores everything cleanly before resuming unwind.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = b.with_local_rollback(
+                |b| {
+                    b.edge_mut(e0)?.tolerance = 1.25;
+                    b.set_tolerance(0.5);
+                    panic!("simulated failure");
+                },
+                Result::is_ok,
+            );
+        }));
+        assert!(caught.is_err());
+        assert_eq!(summary(&b), before);
     }
 }

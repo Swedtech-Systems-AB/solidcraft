@@ -281,25 +281,48 @@ fn heal_parts(
     }
     let done: Vec<ItemHeal> = {
         let outcomes: &[Outcome] = outcomes;
-        crate::par::map_on_threads(&items, workers.max(1), |(item, of)| {
+        // Dispatch heaviest bodies first (LPT) so large parts start immediately alongside small
+        // ones; results are placed back in original `items` order for deterministic output.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| {
+            let faces = |idx: usize| {
+                items
+                    .get(idx)
+                    .and_then(|(_, of)| of.first())
+                    .and_then(|&j| jobs.get(j))
+                    .map_or(0, |j| j.body.face_count())
+            };
+            faces(b).cmp(&faces(a)).then(a.cmp(&b))
+        });
+        let ran = crate::par::map_on_threads(&order, workers.max(1), |&idx| {
+            let Some((item, of)) = items.get(idx) else {
+                return ItemHeal::default();
+            };
             let done = heal_item(jobs, outcomes, *item, of, heals);
             if let Some(progress) = progress {
                 progress.item_finished();
             }
             done
-        })
-        .into_iter()
-        .zip(&items)
-        .map(|(done, (item, _))| {
-            done.unwrap_or_else(|| {
-                let label = jobs.iter().find(|j| j.item == *item).map(|j| j.label.clone()).unwrap_or_default();
-                ItemHeal {
-                    note: Some((IssueKind::NeedsRepair, format!("{label}: the tolerance heal failed: it failed in the kernel"))),
-                    ..ItemHeal::default()
-                }
+        });
+        let mut ordered: Vec<Option<ItemHeal>> = (0..items.len()).map(|_| None).collect();
+        for (idx, res) in order.into_iter().zip(ran) {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = res;
+            }
+        }
+        ordered
+            .into_iter()
+            .zip(&items)
+            .map(|(done, (item, _))| {
+                done.unwrap_or_else(|| {
+                    let label = jobs.iter().find(|j| j.item == *item).map(|j| j.label.clone()).unwrap_or_default();
+                    ItemHeal {
+                        note: Some((IssueKind::NeedsRepair, format!("{label}: the tolerance heal failed: it failed in the kernel"))),
+                        ..ItemHeal::default()
+                    }
+                })
             })
-        })
-        .collect()
+            .collect()
     };
     let mut notes = HashMap::new();
     let mut bodies = Vec::new();
@@ -386,14 +409,30 @@ fn run(
         solidcraft_smlib::stop::scoped(over, || {
             own.within(|| {
                 crate::validation::within(scope, || {
-                    let outcomes = crate::par::map_on_threads(jobs, workers.max(1), |job| {
-                        let outcome = check(job);
+                    let mut order: Vec<usize> = (0..jobs.len()).collect();
+                    order.sort_by(|&a, &b| {
+                        let fa = jobs.get(a).map_or(0, |j| j.body.face_count());
+                        let fb = jobs.get(b).map_or(0, |j| j.body.face_count());
+                        fb.cmp(&fa).then(a.cmp(&b))
+                    });
+                    let ran = crate::par::map_on_threads(&order, workers.max(1), |&idx| {
+                        let outcome = jobs.get(idx).map_or_else(
+                            || Outcome::CouldNotRun("SMLib's check could not run: job index out of bounds".into()),
+                            check,
+                        );
                         shared.item_finished();
                         outcome
-                    })
-                    .into_iter()
-                    .map(|o| o.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())))
-                    .collect();
+                    });
+                    let mut ordered: Vec<Option<Outcome>> = (0..jobs.len()).map(|_| None).collect();
+                    for (idx, res) in order.into_iter().zip(ran) {
+                        if let Some(slot) = ordered.get_mut(idx) {
+                            *slot = res;
+                        }
+                    }
+                    let outcomes = ordered
+                        .into_iter()
+                        .map(|o| o.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())))
+                        .collect();
                     settle(jobs, outcomes, heals, workers, Some(shared))
                 })
             })

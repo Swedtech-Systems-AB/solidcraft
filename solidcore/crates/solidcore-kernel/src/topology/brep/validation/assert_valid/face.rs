@@ -173,6 +173,19 @@ pub(super) fn precompute_faces_readonly(
         if let (Ok(result), Some(lv)) = (&mut shape, level) {
             result.spline_checked_clean = spline_checked_clean(wk, b, f, lv);
         }
+        // Prewarm the shared 3D loop-walk orientation memo (`WalkMemo`) in parallel for faces with
+        // multiple loops so `assert_test_face37` hits the cache serially without repeating walks.
+        if need {
+            if let Ok(loops) = fp2::loops(b, f, false, None) {
+                if loops.len() >= 2 {
+                    for l in loops {
+                        let _ = crate::topology::face::p3::compute_loop_orientation_3d(
+                            wk, b, f, l, None,
+                        );
+                    }
+                }
+            }
+        }
         (f, shape)
     })
 }

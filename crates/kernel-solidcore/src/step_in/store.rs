@@ -403,7 +403,7 @@ impl Shares {
 /// `until` is cancelled: the bodies left stay unmeasured.
 fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
     let mut seen = HashSet::with_capacity(bodies.len());
-    let to_measure: Vec<&crate::Body> = bodies
+    let mut to_measure: Vec<&crate::Body> = bodies
         .iter()
         .copied()
         .filter(|b| !b.is_mesh() && b.caches_smlib_mass() && (b.cached_mass().is_none() || b.cached_bounds().is_none()) && seen.insert(b.solid_id()))
@@ -411,6 +411,8 @@ fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
     if to_measure.is_empty() {
         return;
     }
+    // Dispatch largest bodies first (LPT) so heavy parts never trail on one core.
+    to_measure.sort_by(|a, b| b.face_count().cmp(&a.face_count()));
     let results = crate::watch::watching(until.clone(), || crate::measure_mass_many(&to_measure));
     for (body, res) in to_measure.into_iter().zip(results) {
         if until.cancelled() {
@@ -429,6 +431,7 @@ fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
 /// cancelled ([`warm_measures`]).
 fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>, until: Arc<dyn crate::watch::Watch>) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("import", "step.keep");
+    let read_len = read.bodies.len();
     let mut all_bodies: Vec<&crate::Body> = read.bodies.iter().map(|b| &b.body).collect();
     if let Some((_, healed)) = check {
         all_bodies.extend(healed.iter().map(|h| &h.body));
@@ -436,11 +439,41 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
     warm_measures(&all_bodies, until.clone());
     // Not asked of a body once `until` is cancelled: one being measured elsewhere is waited for.
     let measure = |body: &crate::Body| if until.cancelled() { KeptMeasure::default() } else { KeptMeasure::of(body) };
+    let encode_many = |items: &[&crate::Body]| -> Result<Vec<Vec<u8>>> {
+        if items.len() <= 1 {
+            return items.iter().map(|b| crate::encode_native_body(b)).collect();
+        }
+        // Dispatch largest bodies first (LPT) so read + healed copies of a large body encode in
+        // parallel instead of trailing serially, then scatter results back to original order.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| {
+            let fa = items.get(a).map_or(0, |x| x.face_count());
+            let fb = items.get(b).map_or(0, |x| x.face_count());
+            fb.cmp(&fa).then(a.cmp(&b))
+        });
+        let ran = crate::par::map_on_threads(&order, 4, |&idx| {
+            items.get(idx).map_or_else(|| Err(invalid("encode body index")), |&b| crate::encode_native_body(b))
+        });
+        let mut ordered: Vec<Option<Result<Vec<u8>>>> = (0..items.len()).map(|_| None).collect();
+        for (idx, res) in order.into_iter().zip(ran) {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = res;
+            }
+        }
+        ordered.into_iter().map(|r| r.unwrap_or_else(|| Err(invalid("parallel native encode worker failed")))).collect()
+    };
+    let (read_encoded, healed_encoded) = match check {
+        Some(_) => {
+            let mut all = encode_many(&all_bodies)?;
+            let healed_part = all.split_off(read_len);
+            (all, Some(healed_part))
+        }
+        None => (encode_many(&all_bodies)?, None),
+    };
     let mut breps = Vec::new();
     let mut shares = Shares::default();
     let mut bodies = Vec::with_capacity(read.bodies.len());
-    for b in &read.bodies {
-        let brep = crate::encode_native_body(&b.body)?;
+    for (b, brep) in read.bodies.iter().zip(read_encoded) {
         bodies.push(KeptBody {
             source_item: b.source_item,
             face_origin: b.face_origin.clone(),
@@ -463,11 +496,10 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         });
         breps.push(brep);
     }
-    let check = match check {
-        Some((issues, healed)) => {
+    let check = match (check, healed_encoded) {
+        (Some((issues, healed)), Some(encoded)) => {
             let mut kept = Vec::with_capacity(healed.len());
-            for h in healed {
-                let brep = crate::encode_native_body(&h.body)?;
+            for (h, brep) in healed.iter().zip(encoded) {
                 kept.push(KeptHeal {
                     index: h.index,
                     face_origin: h.face_origin.clone(),
@@ -481,11 +513,12 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             }
             Some(KeptCheck { issues: issues.to_vec(), healed: kept })
         }
-        None => None,
+        _ => None,
     };
+    let share_refs: Vec<&crate::Body> = shares.0.iter().map(crate::DisplayShare::original).collect();
+    let share_encoded = encode_many(&share_refs)?;
     let mut share_lengths = Vec::with_capacity(shares.0.len());
-    for share in &shares.0 {
-        let brep = crate::encode_native_body(share.original())?;
+    for brep in share_encoded {
         share_lengths.push(brep.len() as u64);
         breps.push(brep);
     }

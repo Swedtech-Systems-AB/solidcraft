@@ -20,9 +20,10 @@ use solidcore::heal::gap::GapFunction;
 use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::mass::integrator::properties::{
     brep_area_about, brep_area_about_prepared, brep_mass_properties_estimated,
-    brep_mass_properties_estimated_prepared, edge_length, face_area, face_area_prepared,
-    face_centroid, face_centroid_prepared, region_material, AreaAbout, EstimatedMassProperties,
-    MassPropertyRequest, PropertyAttributes,
+    brep_mass_properties_estimated_prepared, brep_mass_properties_estimated_prepared_with_bounds,
+    brep_mass_properties_estimated_with_bounds, edge_length, face_area, face_area_prepared,
+    face_centroid, face_centroid_prepared, region_material, AreaAbout, MassPropertyRequest,
+    PropertyAttributes,
 };
 pub use solidcore::prism::measure::FaceRun;
 pub use solidcore::prism::measure::StraightBy;
@@ -101,9 +102,9 @@ fn read_else_make<T>(
 
 /// Unit density over every material region, with no per-entity mass attribute (the attribute
 /// store is empty): the request [`Body::mass_properties`] measures.
-fn centroidal_properties(
-    measure: impl FnOnce(&PropertyAttributes<'_>) -> solidcore::Result<EstimatedMassProperties>,
-) -> solidcore::Result<EstimatedMassProperties> {
+fn centroidal_properties<T>(
+    measure: impl FnOnce(&PropertyAttributes<'_>) -> solidcore::Result<T>,
+) -> solidcore::Result<T> {
     let store = AttributeStore::default();
     measure(&PropertyAttributes {
         store: &store,
@@ -1026,6 +1027,56 @@ impl Body {
             products: array(r.products),
             tensor: r.inertia_tensor(),
         })
+    }
+
+    /// [`Body::mass_properties`], also returning the exact tight bounding box computed during the
+    /// estimate so callers needing both do not compute `CalculateTightBoundingBox` twice.
+    pub fn mass_properties_with_bounds(
+        &self,
+        relative_accuracy: f64,
+    ) -> Result<(MassPropertiesEstimate, Option<([f64; 3], [f64; 3])>)> {
+        let request = MassPropertyRequest::centroidal();
+        let (r, bbox) = read_else_make(
+            "mass_properties",
+            self,
+            |k, b| {
+                centroidal_properties(|attrs| {
+                    brep_mass_properties_estimated_prepared_with_bounds(
+                        k,
+                        b,
+                        relative_accuracy,
+                        &request,
+                        attrs,
+                    )
+                })
+            },
+            |k, b| {
+                centroidal_properties(|attrs| {
+                    brep_mass_properties_estimated_with_bounds(
+                        k,
+                        b,
+                        relative_accuracy,
+                        &request,
+                        attrs,
+                    )
+                })
+            },
+        )??;
+        let (lo, hi) = (array(bbox.min()), array(bbox.max()));
+        let valid_box = lo.iter().chain(&hi).all(|v| v.is_finite())
+            && !lo.iter().zip(&hi).any(|(a, b)| a > b);
+        Ok((
+            MassPropertiesEstimate {
+                requested_accuracy: r.requested_accuracy,
+                area: r.area,
+                volume: r.volume,
+                centroid: array(r.centroid),
+                moments: array(r.inertia),
+                products: array(r.products),
+                tensor: r.inertia_tensor(),
+            },
+            valid_box.then_some((lo, hi)),
+        ))
     }
 
     /// Every face's area, each counted once (sheets, open shells and partitions between two
