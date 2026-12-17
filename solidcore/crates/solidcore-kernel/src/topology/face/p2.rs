@@ -2489,15 +2489,9 @@ impl OdeArea<'_> {
     ///
     /// Those of the curve evaluation and the inner integration evaluator.
     pub fn evaluate(&self, k: &Kernel, t: f64, dydx: &mut Vec<f64>) -> Result<()> {
-        let pv = self.uv_curve.evaluate(k, t, 1, true, true)?;
-        let p0 = pv
-            .first()
-            .copied()
-            .ok_or_else(|| null("OdeArea: no curve point"))?;
-        let p1 = pv
-            .get(1)
-            .copied()
-            .ok_or_else(|| null("OdeArea: no curve tangent"))?;
+        let mut pv = [Vec3::ZERO; 2];
+        self.uv_curve.evaluate_into(k, t, true, true, &mut pv)?;
+        let [p0, p1] = pv;
 
         let num_components = self.y_scale.len();
         if p1.x == 0.0 {

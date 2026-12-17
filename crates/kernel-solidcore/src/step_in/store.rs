@@ -403,7 +403,7 @@ impl Shares {
 /// `until` is cancelled: the bodies left stay unmeasured.
 fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
     let mut seen = HashSet::with_capacity(bodies.len());
-    let mut to_measure: Vec<&crate::Body> = bodies
+    let to_measure: Vec<&crate::Body> = bodies
         .iter()
         .copied()
         .filter(|b| !b.is_mesh() && b.caches_smlib_mass() && (b.cached_mass().is_none() || b.cached_bounds().is_none()) && seen.insert(b.solid_id()))
@@ -411,10 +411,32 @@ fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
     if to_measure.is_empty() {
         return;
     }
-    // Dispatch largest bodies first (LPT) so heavy parts never trail on one core.
-    to_measure.sort_by(|a, b| b.face_count().cmp(&a.face_count()));
-    let results = crate::watch::watching(until.clone(), || crate::measure_mass_many(&to_measure));
-    for (body, res) in to_measure.into_iter().zip(results) {
+    // Measure heavy bodies sequentially in read-before-healed order (preserving input order for
+    // equal face counts) so each large body gets all worker threads via `summands_beside` without
+    // `POOL_BUSY` contention and healed copies hit `FaceMassMemo` populated by their read copy.
+    // Lighter bodies run in parallel across outer threads as before.
+    const HEAVY_FACES: usize = 500;
+    let (mut heavy, mut light): (Vec<&crate::Body>, Vec<&crate::Body>) =
+        to_measure.into_iter().partition(|b| b.face_count() >= HEAVY_FACES);
+    heavy.sort_by(|a, b| b.face_count().cmp(&a.face_count()));
+    for body in heavy {
+        if until.cancelled() {
+            return;
+        }
+        let res = crate::watch::watching(until.clone(), || crate::measure_mass(body));
+        if until.cancelled() {
+            return;
+        }
+        if res.is_err() && body.cached_bounds().is_none() {
+            let _ = body.exact_bounds();
+        }
+    }
+    if light.is_empty() || until.cancelled() {
+        return;
+    }
+    light.sort_by(|a, b| b.face_count().cmp(&a.face_count()));
+    let results = crate::watch::watching(until.clone(), || crate::measure_mass_many(&light));
+    for (body, res) in light.into_iter().zip(results) {
         if until.cancelled() {
             return;
         }

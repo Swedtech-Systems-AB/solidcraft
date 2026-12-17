@@ -13,10 +13,8 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::Shape;
 use solidcore::geom::tol::{
-    brep_zone_tol_3d, context_xsect_tol_3d, tol_mul, xsect_tol_3d_from_zones, zone_tol3d,
-    SmallTopoType,
+    brep_zone_tol_3d, tol_mul, xsect_tol_3d_from_zones, zone_tol3d, SmallTopoType,
 };
-use solidcore::heal::gap::GapFunction;
 use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::mass::integrator::properties::{
     brep_area_about, brep_area_about_prepared, brep_mass_properties_estimated,
@@ -1273,10 +1271,10 @@ impl Body {
             if interval.max().partial_cmp(&interval.min()) != Some(std::cmp::Ordering::Greater) {
                 return Ok(Err(refused("empty edge interval")));
             }
-            // SmTol::GetXSectTol3d of the process context: it only classifies the samples
-            let tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
-            let mut gaps = GapFunction::crv_srf(tol, curve, &interval, surface, 20);
-            Ok(Ok(gaps.max_gap_sample(k, false)?.length()))
+            let gap = solidcore::topology::edgeuse::p1::max_edge_face_gap_length_memoized(
+                k, curve, &interval, surface,
+            )?;
+            Ok(Ok(gap))
         })??;
         if gap.is_finite() {
             Ok(gap)
