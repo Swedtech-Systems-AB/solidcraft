@@ -182,7 +182,7 @@ impl Body {
             if !unknown && lv.code() > 0 {
                 take_blend_gaps_side_by_side(k, b, lv, scope);
             }
-            let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
+            let checked = answer(unknown, || check_brep_scoped_discarding(k, b, lv, scope))?;
             if let Ok(c) = &checked {
                 if c.failures().next().is_some() {
                     owners = EdgeOwners::own(b, c);
