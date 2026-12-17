@@ -88,15 +88,66 @@ pub fn span(u: &[f64], p: usize, n: usize, x: f64) -> usize {
     k
 }
 
-/// Flat matrix version of the station's `ders_basis`, returning `ders.at(r, j)` for
-/// `0 <= r <= d`, `0 <= j <= p` without allocating a `Vec<Vec<T>>`.
-#[must_use]
-pub fn ders_basis_flat<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize) -> Mat<T> {
+/// Maximum curve/derivative degree handled on the stack without heap allocations.
+const STACK_DEG: usize = 7;
+/// Buffer stride for degrees up to [`STACK_DEG`].
+const STACK_CAP: usize = STACK_DEG + 1;
+
+/// Fixed-stride mutable slice view of a row-major matrix, matching [`Mat`]'s signed indexing.
+struct MatMut<'a, T> {
+    cols: usize,
+    data: &'a mut [T],
+}
+
+impl<T: GnScalar> MatMut<'_, T> {
+    #[inline]
+    fn index(&self, i: isize, j: isize) -> Option<usize> {
+        let i = usize::try_from(i).ok()?;
+        let j = usize::try_from(j).ok()?;
+        if j >= self.cols {
+            return None;
+        }
+        Some(i * self.cols + j)
+    }
+
+    #[inline]
+    fn at(&self, i: isize, j: isize) -> T {
+        self.index(i, j)
+            .and_then(|x| self.data.get(x))
+            .copied()
+            .unwrap_or_else(|| T::of(0.0))
+    }
+
+    #[inline]
+    fn set(&mut self, i: isize, j: isize, v: T) {
+        if let Some(x) = self.index(i, j).and_then(|x| self.data.get_mut(x)) {
+            *x = v;
+        }
+    }
+}
+
+/// Core `ders_basis` kernel writing `(d + 1) x (p + 1)` row-major entries into `ders_out`
+/// using caller-supplied scratch slices (stack arrays for `p <= STACK_DEG`, heap otherwise).
+#[allow(clippy::too_many_arguments)]
+fn ders_basis_core<T: GnScalar>(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: T,
+    d: usize,
+    ndu_buf: &mut [T],
+    left: &mut [T],
+    right: &mut [T],
+    a_buf: &mut [T],
+    ders_out: &mut [T],
+) {
     let (k, p) = (k as isize, p as isize);
     let pu = p as usize;
-    let mut ndu = Mat::zeros(pu + 1, pu + 1);
-    let mut left = vec![T::of(0.0); pu + 1];
-    let mut right = vec![T::of(0.0); pu + 1];
+    let cols = pu + 1;
+    let mut ndu = MatMut {
+        cols,
+        data: ndu_buf,
+    };
     let at = |v: &[T], i: isize| {
         usize::try_from(i)
             .ok()
@@ -104,15 +155,15 @@ pub fn ders_basis_flat<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usiz
             .copied()
             .unwrap_or_else(|| T::of(0.0))
     };
-    let put = |v: &mut [T], i: isize, x: T| {
+    let put = |v: &mut [T], i: isize, val: T| {
         if let Some(y) = usize::try_from(i).ok().and_then(|i| v.get_mut(i)) {
-            *y = x;
+            *y = val;
         }
     };
     ndu.set(0, 0, T::of(1.0));
     for j in 1..=p {
-        put(&mut left, j, x - T::of(knot(u, k + 1 - j)));
-        put(&mut right, j, T::of(knot(u, k + j)) - x);
+        put(left, j, x - T::of(knot(u, k + 1 - j)));
+        put(right, j, T::of(knot(u, k + j)) - x);
         let mut saved = T::of(0.0);
         for r in 0..j {
             // the knots are exact: their difference is rounded in T (outward for an
@@ -123,16 +174,22 @@ pub fn ders_basis_flat<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usiz
                 T::of(knot(u, k + r + 1)) - T::of(knot(u, k + 1 - j + r)),
             );
             let temp = ndu.at(r, j - 1) / ndu.at(j, r);
-            ndu.set(r, j, saved + at(&right, r + 1) * temp);
-            saved = at(&left, j - r) * temp;
+            ndu.set(r, j, saved + at(right, r + 1) * temp);
+            saved = at(left, j - r) * temp;
         }
         ndu.set(j, j, saved);
     }
-    let mut ders = Mat::zeros(d + 1, pu + 1);
+    let mut ders = MatMut {
+        cols,
+        data: ders_out,
+    };
     for j in 0..=p {
         ders.set(0, j, ndu.at(j, p));
     }
-    let mut a = Mat::zeros(2, pu + 1);
+    let mut a = MatMut {
+        cols,
+        data: a_buf,
+    };
     let du = if (d as isize) < p { d as isize } else { p };
     for r in 0..=p {
         let (mut s1, mut s2) = (0_isize, 1_isize);
@@ -170,6 +227,55 @@ pub fn ders_basis_flat<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usiz
         }
         f *= (p - kk) as f64;
     }
+}
+
+/// Evaluates `ders_basis` into caller-owned row-major slice `ders_out` (length `(d + 1) * (p + 1)`),
+/// keeping all scratch storage on the stack for `p <= STACK_DEG`.
+fn ders_basis_into_slice<T: GnScalar>(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: T,
+    d: usize,
+    ders_out: &mut [T],
+) {
+    let cols = p + 1;
+    let zero = T::of(0.0);
+    ders_out.fill(zero);
+    if p <= STACK_DEG {
+        let mut ndu = [zero; STACK_CAP * STACK_CAP];
+        let mut left = [zero; STACK_CAP];
+        let mut right = [zero; STACK_CAP];
+        let mut a = [zero; 2 * STACK_CAP];
+        ders_basis_core(
+            u,
+            k,
+            p,
+            x,
+            d,
+            &mut ndu[..cols * cols],
+            &mut left[..cols],
+            &mut right[..cols],
+            &mut a[..2 * cols],
+            ders_out,
+        );
+    } else {
+        let mut ndu = vec![zero; cols * cols];
+        let mut left = vec![zero; cols];
+        let mut right = vec![zero; cols];
+        let mut a = vec![zero; 2 * cols];
+        ders_basis_core(
+            u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, ders_out,
+        );
+    }
+}
+
+/// Flat matrix version of the station's `ders_basis`, returning `ders.at(r, j)` for
+/// `0 <= r <= d`, `0 <= j <= p` without allocating a `Vec<Vec<T>>`.
+#[must_use]
+pub fn ders_basis_flat<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize) -> Mat<T> {
+    let mut ders = Mat::zeros(d + 1, p + 1);
+    ders_basis_into_slice(u, k, p, x, d, &mut ders.data);
     ders
 }
 
@@ -320,8 +426,50 @@ fn derivs_over(
     let k1 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.hi));
     let fixed = piece.is_some();
     let p = cn.p;
+    let p_len = p + 1;
+    let ld_len = ld + 1;
     let mut first = true;
-    let mut rd = vec![VZ; ld + 1];
+    let mut rd = vec![VZ; ld_len];
+
+    // Stack-allocated scratch for the common degree/derivative range (`p <= 7, ld <= 7`);
+    // higher degrees allocate once outside the span loop and reuse across spans.
+    let mut nb_stack = [IZ; STACK_CAP * STACK_CAP];
+    let mut am_stack = [VZ; STACK_CAP];
+    let mut wm_stack = [IZ; STACK_CAP];
+    let mut av_stack = [VZ; STACK_CAP];
+    let mut wv_stack = [IZ; STACK_CAP];
+    let mut cv_stack = [VZ; STACK_CAP];
+    let mut nb_heap = Vec::new();
+    let mut am_heap = Vec::new();
+    let mut wm_heap = Vec::new();
+    let mut av_heap = Vec::new();
+    let mut wv_heap = Vec::new();
+    let mut cv_heap = Vec::new();
+    let (nb_buf, am, wm): (&mut [Ivl], &mut [V3<Ivl>], &mut [Ivl]) = if p <= STACK_DEG {
+        (
+            &mut nb_stack[..p_len * p_len],
+            &mut am_stack[..p_len],
+            &mut wm_stack[..p_len],
+        )
+    } else {
+        nb_heap.resize(p_len * p_len, IZ);
+        am_heap.resize(p_len, VZ);
+        wm_heap.resize(p_len, IZ);
+        (&mut nb_heap, &mut am_heap, &mut wm_heap)
+    };
+    let (av, wv, cv): (&mut [V3<Ivl>], &mut [Ivl], &mut [V3<Ivl>]) = if ld <= STACK_DEG {
+        (
+            &mut av_stack[..ld_len],
+            &mut wv_stack[..ld_len],
+            &mut cv_stack[..ld_len],
+        )
+    } else {
+        av_heap.resize(ld_len, VZ);
+        wv_heap.resize(ld_len, IZ);
+        cv_heap.resize(ld_len, VZ);
+        (&mut av_heap, &mut wv_heap, &mut cv_heap)
+    };
+
     for k in k0..=k1 {
         let ki = k as isize;
         let has_span = knot(&cn.u, ki) < knot(&cn.u, ki + 1);
@@ -347,15 +495,14 @@ fn derivs_over(
         // over [a, b] are its Taylor polynomials at the middle m, from exact point
         // derivatives (rounding only)
         let m = 0.5 * (a + b);
-        let nb = ders_basis_flat(&cn.u, k, p, Ivl::from(m), p);
-        let mut am = vec![VZ; p + 1];
-        let mut wm = vec![IZ; p + 1];
+        ders_basis_into_slice(&cn.u, k, p, Ivl::from(m), p, nb_buf);
         for d in 0..=p {
             let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
+            let row_off = d * p_len;
             for j in 0..=p {
                 // k >= p (sm_Span)
                 let li = 4 * (k + j - p);
-                let nj = nb.at(d as isize, j as isize);
+                let nj = nb_buf.get(row_off + j).copied().unwrap_or(IZ);
                 let weight = pw_at(&cn.pw, li + 3);
                 let coordinate = |axis: usize| {
                     let value = Ivl::from(pw_at(&cn.pw, li + axis));
@@ -391,15 +538,15 @@ fn derivs_over(
             CurveShift::Middle => {
                 // The curve's point at the piece's middle, as doubles: any finite point is
                 // sound, and this makes C − o smallest over [a, b].
-                let a0 = at1(&am, 0, VZ);
-                let w0 = at1(&wm, 0, IZ).mid();
+                let a0 = at1(am, 0, VZ);
+                let w0 = at1(wm, 0, IZ).mid();
                 let o = [a0.x.mid() / w0, a0.y.mid() / w0, a0.z.mid() / w0];
                 let finite = o.iter().all(|x| x.is_finite());
                 (finite.then_some(o), finite)
             }
         };
         if let Some([ox, oy, oz]) = about {
-            for (ad, &w) in am.iter_mut().zip(&wm) {
+            for (ad, &w) in am.iter_mut().zip(wm.iter()) {
                 // (A − o w): the homogeneous form of C − o
                 ad.x = ad.x - Ivl::from(ox) * w;
                 ad.y = ad.y - Ivl::from(oy) * w;
@@ -407,8 +554,6 @@ fn derivs_over(
             }
         }
         let dt = Ivl::new(a, b) - Ivl::from(m);
-        let mut av = vec![VZ; ld + 1];
-        let mut wv = vec![IZ; ld + 1];
         for d in 0..=ld {
             let (mut x, mut y, mut z, mut w, mut pwr) = (IZ, IZ, IZ, IZ, Ivl::from(1.0));
             let mut f = 1.0_f64;
@@ -418,26 +563,25 @@ fn derivs_over(
                     f *= (j - d) as f64;
                 }
                 let c = pwr * (Ivl::from(1.0) / Ivl::from(f));
-                let aj = at1(&am, j, VZ);
+                let aj = at1(am, j, VZ);
                 x = x + aj.x * c;
                 y = y + aj.y * c;
                 z = z + aj.z * c;
-                w = w + at1(&wm, j, IZ) * c;
+                w = w + at1(wm, j, IZ) * c;
             }
             if let (Some(ad), Some(wd)) = (av.get_mut(d), wv.get_mut(d)) {
                 *ad = V3 { x, y, z };
                 *wd = w;
             }
         }
-        let w0 = at1(&wv, 0, IZ);
-        let mut cv = vec![VZ; ld + 1];
+        let w0 = at1(wv, 0, IZ);
         for d in 0..=ld {
-            let mut v = at1(&av, d, VZ);
+            let mut v = at1(av, d, VZ);
             let mut c = 1.0_f64;
             for i in 1..=d {
                 c = c * (d - i + 1) as f64 / i as f64;
-                let wi = at1(&wv, i, IZ);
-                let cdi = at1(&cv, d - i, VZ);
+                let wi = at1(wv, i, IZ);
+                let cdi = at1(cv, d - i, VZ);
                 v.x = v.x - Ivl::from(c) * wi * cdi.x;
                 v.y = v.y - Ivl::from(c) * wi * cdi.y;
                 v.z = v.z - Ivl::from(c) * wi * cdi.z;
@@ -458,7 +602,7 @@ fn derivs_over(
                 c0.z = c0.z + Ivl::from(oz);
             }
         }
-        for (r, c) in rd.iter_mut().zip(&cv) {
+        for (r, c) in rd.iter_mut().zip(cv.iter()) {
             if first {
                 *r = *c;
             } else {
@@ -474,4 +618,67 @@ fn derivs_over(
         ));
     }
     Ok(rd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_ders_basis<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize) -> Mat<T> {
+        let cols = p + 1;
+        let mut ndu = vec![T::of(0.0); cols * cols];
+        let mut left = vec![T::of(0.0); cols];
+        let mut right = vec![T::of(0.0); cols];
+        let mut a = vec![T::of(0.0); 2 * cols];
+        let mut out = Mat::zeros(d + 1, cols);
+        ders_basis_core(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, &mut out.data);
+        out
+    }
+
+    #[test]
+    fn stack_ders_basis_matches_heap_bit_for_bit() {
+        for p in [1_usize, 2, 3, 5, 7, 8] {
+            let n = p + 3;
+            let mut u = vec![0.0; p + 1];
+            for i in 1..(n - p) {
+                u.push(i as f64 / (n - p) as f64);
+            }
+            u.extend(std::iter::repeat_n(1.0, p + 1));
+            for &t in &[0.125, 0.4, 0.73, 0.99] {
+                let sp = span(&u, p, n, t);
+                let got = ders_basis_flat(&u, sp, p, Ivl::from(t), p);
+                let expected = reference_ders_basis(&u, sp, p, Ivl::from(t), p);
+                assert_eq!(got.data.len(), expected.data.len());
+                for (a, b) in got.data.iter().zip(&expected.data) {
+                    assert_eq!(a.lo.to_bits(), b.lo.to_bits(), "p={p} t={t}");
+                    assert_eq!(a.hi.to_bits(), b.hi.to_bits(), "p={p} t={t}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_and_heap_derivs_over_cover_exact_points() {
+        for p in [1_usize, 3, 7, 8] {
+            let n = p + 2;
+            let mut u = vec![0.0; p + 1];
+            u.push(0.5);
+            u.extend(std::iter::repeat_n(1.0, p + 1));
+            let mut pw = Vec::with_capacity(4 * n);
+            for i in 0..n {
+                let t = i as f64 / (n - 1) as f64;
+                let w = 1.0 + 0.1 * (i % 3) as f64;
+                pw.extend_from_slice(&[t * w, (t * t) * w, (0.25 * t) * w, w]);
+            }
+            let cn = NurbsCurve { p, n, u, pw };
+            let d_mid = curve_derivs_over(&cn, Ivl::new(0.2, 0.7), 2, None).unwrap();
+            let d_about =
+                curve_derivs_over_about(&cn, Ivl::new(0.2, 0.7), 2, None, [0.4, 0.2, 0.1]).unwrap();
+            assert_eq!(d_mid.len(), 3);
+            assert_eq!(d_about.len(), 3);
+            for v in &d_mid {
+                assert!(v.x.lo <= v.x.hi && v.y.lo <= v.y.hi && v.z.lo <= v.z.hi);
+            }
+        }
+    }
 }

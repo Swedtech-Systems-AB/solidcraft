@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 use solidcore::heal::bad_gaps::{heal_bad_gaps, BadGapHealed, GapRefusal};
 use solidcore::heal::curve_cusps::{
-    heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed, CuspRefusal,
+    has_any_curve_cusp, heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed, CuspRefusal,
 };
 use solidcore::heal::periodic_seams::{
     heal_periodic_seams as core_heal_periodic_seams, PeriodicSeamHealed, SeamHealKind, SeamRefusal,
@@ -293,13 +293,12 @@ pub fn heal_tolerance_defects(
         why_not: None,
     };
     let made = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let (mut a, expect_copy, copies, tolerances, proof) = {
+        let (mut a, copies, tolerances, proof) = {
             let g = body.lock();
             if order.faces.iter().any(|&f| g.face(f).is_err()) {
                 return Ok(Err(Error::Argument));
             }
             let (a, map) = brep_copy_mapped(k, &g)?;
-            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
             let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
                 EntityRef::Face(f) => Some(f),
                 _ => None,
@@ -318,7 +317,7 @@ pub fn heal_tolerance_defects(
                     tolerances.push((EntityRef::Vertex(c), g.vertex(v)?.tolerance));
                 }
             }
-            (a, expect_copy, copies, tolerances, g.proof())
+            (a, copies, tolerances, g.proof())
         };
         let healed = match edit_brep(k, &mut a, |k, b, scope| {
             heal_short_edges_and_slivers(k, b, scope.env)
@@ -328,7 +327,7 @@ pub fn heal_tolerance_defects(
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Ok(Err(format!("the heal failed: {e}")))),
         };
-        Ok(Ok(Ok((a, expect_copy, proof, healed, copies, tolerances))))
+        Ok(Ok(Ok((a, proof, healed, copies, tolerances))))
     });
     // An error from the run is an error only for a body the check fails: a body it passes needs
     // no heal, and is given back as it is.
@@ -345,7 +344,7 @@ pub fn heal_tolerance_defects(
             return Ok((None, report));
         }
     };
-    let (a, mut expect_copy, proof, healed, copies, tolerances) = match made {
+    let (a, proof, healed, copies, tolerances) = match made {
         Ok(made) => made,
         Err(why) => {
             report.why_not = Some(why);
@@ -369,9 +368,10 @@ pub fn heal_tolerance_defects(
         return Ok((None, report));
     }
     // The body's own proof, where it holds one, stands for its copy's (the same content). The
-    // proof runs on its own copy, so `a` is the same either way.
+    // proof runs on its own copy, created only once the check has decided to keep proving, so `a`
+    // is the same either way without holding an extra full B-rep copy during healing and checks.
     let finished = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let expect = Expect::of_unless_held(k, &mut expect_copy, Some(&proof))?;
+        let expect = Expect::of_readonly_unless_held(k, body, Some(&proof))?;
         Ok(Ok(match finish(k, a, expect)? {
             Ok(a) => Ok(a),
             Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
@@ -426,10 +426,12 @@ pub fn heal_tolerance_defects(
         report.why_not = Some(format!("the heal would grow {rec_grew} tolerances"));
         return Ok((None, report));
     }
+    let copy_index: std::collections::HashMap<_, _> =
+        copies.iter().enumerate().map(|(i, &c)| (c, i)).collect();
     let face_source = healed_order
         .faces
         .iter()
-        .map(|f| copies.iter().position(|c| c == f))
+        .map(|f| copy_index.get(f).copied())
         .collect::<Option<Vec<usize>>>()
         .ok_or(Error::Exception)?;
     report.kept = true;
@@ -826,33 +828,38 @@ pub fn heal_curve_cusps(
         }
     }
     let made = run_on("heal_curve_cusps", &[("brep", body)], |k| {
-        let (mut a, expect_copy, copies, tolerances, max_orig_tol) = {
+        let Some((mut a, copies, tolerances, max_orig_tol)) = ({
             let g = body.lock();
-            let (a, map) = brep_copy_mapped(k, &g)?;
-            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
-            let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
-                EntityRef::Face(f) => Some(f),
-                _ => None,
-            }) else {
-                return Ok(Err(Error::Exception));
-            };
-            let mut tolerances = Vec::new();
-            let mut max_orig_tol = g.tolerance();
-            for &e in g.edge_list() {
-                let tol = g.edge(e)?.tolerance;
-                max_orig_tol = max_orig_tol.max(tol);
-                if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
-                    tolerances.push((EntityRef::Edge(c), tol));
+            if !has_any_curve_cusp(k, &g)? {
+                None
+            } else {
+                let (a, map) = brep_copy_mapped(k, &g)?;
+                let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
+                    EntityRef::Face(f) => Some(f),
+                    _ => None,
+                }) else {
+                    return Ok(Err(Error::Exception));
+                };
+                let mut tolerances = Vec::new();
+                let mut max_orig_tol = g.tolerance();
+                for &e in g.edge_list() {
+                    let tol = g.edge(e)?.tolerance;
+                    max_orig_tol = max_orig_tol.max(tol);
+                    if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
+                        tolerances.push((EntityRef::Edge(c), tol));
+                    }
                 }
-            }
-            for &v in g.vertex_list() {
-                let tol = g.vertex(v)?.tolerance;
-                max_orig_tol = max_orig_tol.max(tol);
-                if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
-                    tolerances.push((EntityRef::Vertex(c), tol));
+                for &v in g.vertex_list() {
+                    let tol = g.vertex(v)?.tolerance;
+                    max_orig_tol = max_orig_tol.max(tol);
+                    if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
+                        tolerances.push((EntityRef::Vertex(c), tol));
+                    }
                 }
+                Some((a, copies, tolerances, max_orig_tol))
             }
-            (a, expect_copy, copies, tolerances, max_orig_tol)
+        }) else {
+            return Ok(Ok(Ok(None)));
         };
         let healed = match edit_brep(k, &mut a, |k, b, scope| {
             kernel_heal_curve_cusps(k, b, scope.env)
@@ -861,14 +868,7 @@ pub fn heal_curve_cusps(
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
         };
-        Ok(Ok(Ok((
-            a,
-            expect_copy,
-            healed,
-            copies,
-            tolerances,
-            max_orig_tol,
-        ))))
+        Ok(Ok(Ok(Some((a, healed, copies, tolerances, max_orig_tol)))))
     });
     // An error from the run is an error only for a body the check fails: a body it passes needs
     // no heal, and is given back as it is.
@@ -885,8 +885,12 @@ pub fn heal_curve_cusps(
             return Ok((None, report));
         }
     };
-    let (a, mut expect_copy, healed, copies, tolerances, max_orig_tol) = match made {
-        Ok(made) => made,
+    let (a, healed, copies, tolerances, max_orig_tol) = match made {
+        Ok(Some(made)) => made,
+        Ok(None) => {
+            report.why_not = Some("no curve cusp could be healed".into());
+            return Ok((None, report));
+        }
         Err(why) => {
             report.why_not = Some(why);
             return Ok((None, report));
@@ -915,7 +919,7 @@ pub fn heal_curve_cusps(
         return Ok((None, report));
     }
     let finished = run_on("heal_curve_cusps", &[("brep", body)], |k| {
-        let expect = Expect::of(k, &mut expect_copy)?;
+        let expect = Expect::of_readonly_unless_held(k, body, None)?;
         Ok(Ok(match finish(k, a, expect)? {
             Ok(a) => {
                 // Verify post-`finish` (including any UV trims added for closed-solid naming)
@@ -970,10 +974,12 @@ pub fn heal_curve_cusps(
         report.why_not = Some(format!("the heal would grow {rec_grew} tolerances"));
         return Ok((None, report));
     }
+    let copy_index: std::collections::HashMap<_, _> =
+        copies.iter().enumerate().map(|(i, &c)| (c, i)).collect();
     let face_source = healed_order
         .faces
         .iter()
-        .map(|f| copies.iter().position(|c| c == f))
+        .map(|f| copy_index.get(f).copied())
         .collect::<Option<Vec<usize>>>()
         .ok_or(Error::Exception)?;
     report.kept = true;
@@ -1167,11 +1173,7 @@ pub fn heal_periodic_seams(
         if healed.healed_faces.is_empty() {
             return Ok(Ok(Ok((a, healed, copies, tolerances, max_existing))));
         }
-        let mut expect_copy = {
-            let g = body.lock();
-            brep_copy_mapped(k, &g)?.0
-        };
-        let expect = Expect::of(k, &mut expect_copy)?;
+        let expect = Expect::of_readonly_unless_held(k, body, None)?;
         Ok(Ok(match finish(k, a, expect)? {
             Ok(a) => Ok((a, healed, copies, tolerances, max_existing)),
             Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),

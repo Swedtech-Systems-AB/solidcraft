@@ -538,7 +538,7 @@ pub(crate) fn validate_pointers_traced(
         let tol = b.face(f)?.tolerance;
         // not upstream: a face whose neighbourhood passed this check on a body before
         // passes it again ([`crate::geom::check_memo`])
-        let clean = crate::geom::check_memo::face_clean(k, f);
+        let clean = crate::geom::check_memo::pointers_face_clean(k, f);
         let on = if clean {
             None
         } else if crate::topology::trimming_tools::face_uv_curves_present(b, f)?
@@ -551,6 +551,7 @@ pub(crate) fn validate_pointers_traced(
                 none => none.insert(b.clone_standing_for_self()?),
             })
         };
+        let reports_before = r.array.as_ref().map_or(0, |a| a.len());
         let checked = match on {
             Some(on) => crate::topology::trimming_tools::check_face(
                 k,
@@ -562,6 +563,9 @@ pub(crate) fn validate_pointers_traced(
             ),
             None => Ok(()),
         };
+        if checked.is_err() || r.array.as_ref().map_or(0, |a| a.len()) > reports_before {
+            crate::geom::check_memo::mark_pointer_face_dirty(k, f);
+        }
         if let Err(e) = checked {
             if e.is_unported_or_cancelled() {
                 return Err(e);
@@ -875,6 +879,9 @@ pub(crate) fn validate_pointers_traced(
             r.check(b, index, ok, EntityRef::Faceuse(this))?;
         }
     }
+    if !walk {
+        crate::geom::check_memo::mark_pointer_faces_completed(k);
+    }
     // A tolerance past twice the limit is refused from the numbers alone, so on any body,
     // faceless or already failing. The geometric clearance queries need intact topology:
     // without it a vertex from the limit up to twice it cannot prove its clearance, and Test
@@ -918,7 +925,7 @@ fn check_edges(
     if !repair_ends && edges.len() >= 8 && !crate::beside::declines(k) {
         let mut work: Vec<(EdgeId, EdgeuseId, crate::geom::object::ObjectRef)> = Vec::new();
         for &e in &edges {
-            if crate::geom::check_memo::edge_clean(k, e) {
+            if crate::geom::check_memo::pointers_edge_clean(k, e) {
                 continue;
             }
             let Ok(Some(primary)) = b.edge(e).map(|rec| rec.edgeuses.first().copied()) else {
@@ -1012,6 +1019,9 @@ fn check_edges(
         // Not upstream (#21105): an end that turns back is reported, not repaired
         if turned_back {
             r.warning(b, 147, EntityRef::Edge(e))?;
+        }
+        if !good || turned_back {
+            crate::geom::check_memo::mark_pointer_edge_dirty(k, e);
         }
         let uses = b.edge(e)?.edgeuses.clone();
         r.check(b, 62, uses.len() % 2 == 0, EntityRef::Edge(e))?;
@@ -1115,6 +1125,9 @@ fn check_edges(
                 )?;
             }
         }
+    }
+    if !repair_ends {
+        crate::geom::check_memo::mark_pointer_edges_completed(k);
     }
     Ok(())
 }
@@ -2896,7 +2909,7 @@ fn check_edge_geometry(
     } else {
         EdgePass::Check {
             body: b,
-            clean: crate::geom::check_memo::edge_clean(k, e),
+            clean: crate::geom::check_memo::pointers_edge_clean(k, e),
         }
     };
     edge_geometry(k, pass, e, eu, keys(EntityRef::Edge(e)))

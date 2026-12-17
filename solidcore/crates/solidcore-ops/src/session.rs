@@ -1348,7 +1348,7 @@ pub(crate) fn read_else_edit<T: Answer>(
         let mut b = body.lock();
         let r = catch_unwind(AssertUnwindSafe(|| match read(k, &b)? {
             Some(v) => Ok(v),
-            None => b.with_rollback(|br| edit(k, br), kept),
+            None => b.with_local_rollback(|br| edit(k, br), kept),
         }));
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
