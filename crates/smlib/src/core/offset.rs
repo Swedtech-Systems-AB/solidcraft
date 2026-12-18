@@ -40,6 +40,17 @@ pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error 
     }
 }
 
+/// [`offset_error`] for a thicken: a result that is not a solid keeps the step solidcore-ops says
+/// failed and why (`thicken: the sheet and its offset walls did not close into a solid: 2 open
+/// edge(s) ...`) as [`Error::RefusedWithDiagnostic`], where the other offsets word it as the
+/// bare [`Error::NotSolid`].
+pub(super) fn thicken_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
+    match (e, detail) {
+        (solidcore_ops::Error::NotSolid, Some(diagnostic)) => Error::RefusedWithDiagnostic { refusal: solidcore_ops::Error::NotSolid, diagnostic },
+        (e, detail) => offset_error(call, e, detail),
+    }
+}
+
 /// `std::fabs(x) > 1e6` and the rest of the capi's size checks: finite, not zero, at most 1e6.
 fn distance_ok(x: f64) -> bool {
     x.is_finite() && x != 0.0 && x.abs() <= 1e6
@@ -202,7 +213,7 @@ pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Bo
     }
     const CALL: &str = "smlib_thicken";
     let w = working_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken(&w, thickness, symmetric))?;
+    ops_as(CALL, &[("brep", body)], thicken_error, || solidcore_ops::offset::thicken(&w, thickness, symmetric))?;
     Ok(w)
 }
 

@@ -634,6 +634,9 @@ thread_local! {
     /// The kernel's own statement of the last error a call on this thread failed with
     /// ([`take_failure_detail`]).
     static DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The call running on this thread's own statement of which of its steps failed
+    /// ([`note_failure_detail`]): its failure detail, if it refuses.
+    static OWN_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// The call running on this thread ([`current_call`]).
     static CURRENT: Cell<Option<&'static str>> = const { Cell::new(None) };
     /// The code of the last failed call on this thread ([`take_failure_code`]).
@@ -658,6 +661,18 @@ pub(crate) fn keep_words(e: &SolidError) {
         // (a thread being torn down keeps nothing)
         let _ =
             WORDS.try_with(|w| w.replace(Some((e.kind().code(), e.operation(), e.to_string()))));
+    }
+}
+
+/// Records `detail` as the failure detail ([`take_failure_detail`]) of the call running on this
+/// thread, should it refuse: for an operation that refuses with a typed error (such as
+/// [`Error::NotSolid`]) and says which of its steps failed and why. The kernel's kept words
+/// ([`keep_words`]) do not replace it; a kernel error the call fails with does. The last note
+/// wins. Outside a call it does nothing.
+pub(crate) fn note_failure_detail(detail: String) {
+    if in_call() {
+        // (a thread being torn down keeps nothing)
+        let _ = OWN_DETAIL.try_with(|d| d.replace(Some(detail)));
     }
 }
 
@@ -1005,6 +1020,7 @@ fn run_with<T: Answer>(
     };
     TANK.with(|t| t.replace(tank.clone()));
     EMPTY.with(|d| d.set(None));
+    drop(OWN_DETAIL.with(std::cell::RefCell::take));
     CURRENT.with(|c| c.set(Some(call)));
     IN_CALL.with(|d| d.set(d.get() + 1));
     let depth = Depth;
@@ -1109,8 +1125,10 @@ fn run_with<T: Answer>(
     };
     // a bare status the call typed from a kernel error itself: the kernel's words it kept, as a
     // call that failed with the kernel's error leaves them (solidcraft#29646)
+    // or the call's own statement of the step that failed (`note_failure_detail`)
     if kernel_code.is_none() {
-        if let Some(words) = kept_words(failed.as_ref(), noted, words) {
+        let own = OWN_DETAIL.with(std::cell::RefCell::take).filter(|_| failed.is_some());
+        if let Some(words) = own.or_else(|| kept_words(failed.as_ref(), noted, words)) {
             DETAIL.with(|d| d.replace(Some(words)));
         }
     }
