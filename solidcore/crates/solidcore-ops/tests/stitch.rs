@@ -277,7 +277,11 @@ fn a_tight_and_a_loose_sheet_sew_the_same_in_either_order() {
 }
 
 /// One-sided both ways and symmetric, each 2 mm.
-const BOTH_SIDES_AND_SYMMETRIC: [(&str, f64, bool); 3] = [("+2", 2.0, false), ("-2", -2.0, false), ("sym 2", 2.0, true)];
+const BOTH_SIDES_AND_SYMMETRIC: [(&str, f64, bool); 3] = [
+    ("+2", 2.0, false),
+    ("-2", -2.0, false),
+    ("sym 2", 2.0, true),
+];
 /// One-sided both ways, 2 mm.
 const BOTH_SIDES: [(&str, f64, bool); 2] = [("+2", 2.0, false), ("-2", -2.0, false)];
 /// Symmetric, 2 mm.
@@ -286,7 +290,12 @@ const SYMMETRIC: [(&str, f64, bool); 1] = [("sym 2", 2.0, true)];
 /// `patches` sewn at `tol` into one open sheet, then thickened as each of `modes` says (label,
 /// thickness, symmetric): a closed manifold solid each time, of about the sheet's area times the
 /// thickness (within 8 %: the walls at a box's corners add or take some).
-fn assert_stitched_sheet_thickens(name: &str, patches: &[Body], tol: f64, modes: &[(&str, f64, bool)]) {
+fn assert_stitched_sheet_thickens(
+    name: &str,
+    patches: &[Body],
+    tol: f64,
+    modes: &[(&str, f64, bool)],
+) {
     use solidcore_ops::offset::thicken;
 
     let refs: Vec<&Body> = patches.iter().collect();
@@ -298,12 +307,22 @@ fn assert_stitched_sheet_thickens(name: &str, patches: &[Body], tol: f64, modes:
         let copy = sewn.body.copy().unwrap();
         drop(session::take_failure_detail());
         let res = thicken(&copy, t, sym);
-        assert!(res.is_ok(), "{name} [{label}] thicken failed: {res:?} (detail={:?})", session::take_failure_detail());
-        assert!(copy.is_manifold_solid().unwrap(), "{name} [{label}] must be a closed manifold solid");
+        assert!(
+            res.is_ok(),
+            "{name} [{label}] thicken failed: {res:?} (detail={:?})",
+            session::take_failure_detail()
+        );
+        assert!(
+            copy.is_manifold_solid().unwrap(),
+            "{name} [{label}] must be a closed manifold solid"
+        );
         let vol = copy.volume(1e-4).unwrap();
         let approx = sheet_area * t.abs();
         let rel_err = (vol - approx).abs() / approx;
-        assert!(vol > 0.0 && rel_err < 0.08, "{name} [{label}] volume {vol:.2} far from area*t = {approx:.2} (rel_err={rel_err:.4})");
+        assert!(
+            vol > 0.0 && rel_err < 0.08,
+            "{name} [{label}] volume {vol:.2} far from area*t = {approx:.2} (rel_err={rel_err:.4})"
+        );
     }
 }
 
@@ -315,11 +334,36 @@ fn p(x: f64, y: f64, z: f64) -> [f64; 3] {
 /// An open box 100 × 80 × 50 as five planar patches: a floor and four walls.
 fn open_box_5() -> Vec<Body> {
     vec![
-        sheet(&[p(0., 0., 0.), p(0., 80., 0.), p(100., 80., 0.), p(100., 0., 0.)]),
-        sheet(&[p(0., 0., 0.), p(100., 0., 0.), p(100., 0., 50.), p(0., 0., 50.)]),
-        sheet(&[p(0., 80., 0.), p(0., 80., 50.), p(100., 80., 50.), p(100., 80., 0.)]),
-        sheet(&[p(0., 0., 0.), p(0., 0., 50.), p(0., 80., 50.), p(0., 80., 0.)]),
-        sheet(&[p(100., 0., 0.), p(100., 80., 0.), p(100., 80., 50.), p(100., 0., 50.)]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 80., 0.),
+            p(100., 80., 0.),
+            p(100., 0., 0.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(100., 0., 0.),
+            p(100., 0., 50.),
+            p(0., 0., 50.),
+        ]),
+        sheet(&[
+            p(0., 80., 0.),
+            p(0., 80., 50.),
+            p(100., 80., 50.),
+            p(100., 80., 0.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 0., 50.),
+            p(0., 80., 50.),
+            p(0., 80., 0.),
+        ]),
+        sheet(&[
+            p(100., 0., 0.),
+            p(100., 80., 0.),
+            p(100., 80., 50.),
+            p(100., 0., 50.),
+        ]),
     ]
 }
 
@@ -330,31 +374,116 @@ fn open_box_5() -> Vec<Body> {
 fn thicken_stitched_planar_box_skins() {
     all_fixes();
     let open_box_5_mixed = vec![
-        sheet(&[p(0., 0., 0.), p(100., 0., 0.), p(100., 80., 0.), p(0., 80., 0.)]),
-        sheet(&[p(0., 0., 0.), p(100., 0., 0.), p(100., 0., 50.), p(0., 0., 50.)]),
-        sheet(&[p(0., 80., 0.), p(100., 80., 0.), p(100., 80., 50.), p(0., 80., 50.)]),
-        sheet(&[p(0., 0., 0.), p(0., 0., 50.), p(0., 80., 50.), p(0., 80., 0.)]),
-        sheet(&[p(100., 0., 0.), p(100., 0., 50.), p(100., 80., 50.), p(100., 80., 0.)]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(100., 0., 0.),
+            p(100., 80., 0.),
+            p(0., 80., 0.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(100., 0., 0.),
+            p(100., 0., 50.),
+            p(0., 0., 50.),
+        ]),
+        sheet(&[
+            p(0., 80., 0.),
+            p(100., 80., 0.),
+            p(100., 80., 50.),
+            p(0., 80., 50.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 0., 50.),
+            p(0., 80., 50.),
+            p(0., 80., 0.),
+        ]),
+        sheet(&[
+            p(100., 0., 0.),
+            p(100., 0., 50.),
+            p(100., 80., 50.),
+            p(100., 80., 0.),
+        ]),
     ];
     let open_box_6_split_bottom = vec![
-        sheet(&[p(0., 0., 0.), p(0., 80., 0.), p(50., 80., 0.), p(50., 0., 0.)]),
-        sheet(&[p(50., 0., 0.), p(50., 80., 0.), p(100., 80., 0.), p(100., 0., 0.)]),
-        sheet(&[p(0., 0., 0.), p(100., 0., 0.), p(100., 0., 50.), p(0., 0., 50.)]),
-        sheet(&[p(0., 80., 0.), p(0., 80., 50.), p(100., 80., 50.), p(100., 80., 0.)]),
-        sheet(&[p(0., 0., 0.), p(0., 0., 50.), p(0., 80., 50.), p(0., 80., 0.)]),
-        sheet(&[p(100., 0., 0.), p(100., 80., 0.), p(100., 80., 50.), p(100., 0., 50.)]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 80., 0.),
+            p(50., 80., 0.),
+            p(50., 0., 0.),
+        ]),
+        sheet(&[
+            p(50., 0., 0.),
+            p(50., 80., 0.),
+            p(100., 80., 0.),
+            p(100., 0., 0.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(100., 0., 0.),
+            p(100., 0., 50.),
+            p(0., 0., 50.),
+        ]),
+        sheet(&[
+            p(0., 80., 0.),
+            p(0., 80., 50.),
+            p(100., 80., 50.),
+            p(100., 80., 0.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 0., 50.),
+            p(0., 80., 50.),
+            p(0., 80., 0.),
+        ]),
+        sheet(&[
+            p(100., 0., 0.),
+            p(100., 80., 0.),
+            p(100., 80., 50.),
+            p(100., 0., 50.),
+        ]),
     ];
     let gapped_5 = vec![
-        sheet(&[p(0., 0., 0.), p(0., 80., 0.), p(100., 80., 0.), p(100., 0., 0.)]),
-        sheet(&[p(0., -0.05, 0.), p(100., -0.05, 0.), p(100., -0.05, 50.), p(0., -0.05, 50.)]),
-        sheet(&[p(0., 80.05, 0.), p(0., 80.05, 50.), p(100., 80.05, 50.), p(100., 80.05, 0.)]),
-        sheet(&[p(-0.05, 0., 0.), p(-0.05, 0., 50.), p(-0.05, 80., 50.), p(-0.05, 80., 0.)]),
-        sheet(&[p(100.05, 0., 0.), p(100.05, 80., 0.), p(100.05, 80., 50.), p(100.05, 0., 50.)]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 80., 0.),
+            p(100., 80., 0.),
+            p(100., 0., 0.),
+        ]),
+        sheet(&[
+            p(0., -0.05, 0.),
+            p(100., -0.05, 0.),
+            p(100., -0.05, 50.),
+            p(0., -0.05, 50.),
+        ]),
+        sheet(&[
+            p(0., 80.05, 0.),
+            p(0., 80.05, 50.),
+            p(100., 80.05, 50.),
+            p(100., 80.05, 0.),
+        ]),
+        sheet(&[
+            p(-0.05, 0., 0.),
+            p(-0.05, 0., 50.),
+            p(-0.05, 80., 50.),
+            p(-0.05, 80., 0.),
+        ]),
+        sheet(&[
+            p(100.05, 0., 0.),
+            p(100.05, 80., 0.),
+            p(100.05, 80., 50.),
+            p(100.05, 0., 50.),
+        ]),
     ];
     let modes = &BOTH_SIDES_AND_SYMMETRIC;
     assert_stitched_sheet_thickens("open_box_5", &open_box_5(), 1e-5, modes);
     assert_stitched_sheet_thickens("open_box_5_mixed", &open_box_5_mixed, 1e-5, modes);
-    assert_stitched_sheet_thickens("open_box_6_split_bottom", &open_box_6_split_bottom, 1e-5, modes);
+    assert_stitched_sheet_thickens(
+        "open_box_6_split_bottom",
+        &open_box_6_split_bottom,
+        1e-5,
+        modes,
+    );
     assert_stitched_sheet_thickens("gapped_5_tol_025", &gapped_5, 0.25, modes);
 }
 
@@ -362,7 +491,12 @@ fn thicken_stitched_planar_box_skins() {
 /// flange's inner corners.
 fn flanged_box() -> Vec<Body> {
     let mut patches = open_box_5();
-    patches.push(sheet(&[p(0., 0., 50.), p(100., 0., 50.), p(100., -20., 50.), p(0., -20., 50.)]));
+    patches.push(sheet(&[
+        p(0., 0., 50.),
+        p(100., 0., 50.),
+        p(100., -20., 50.),
+        p(0., -20., 50.),
+    ]));
     patches
 }
 
@@ -370,7 +504,12 @@ fn flanged_box() -> Vec<Body> {
 fn thicken_stitched_flanged_box_skin() {
     all_fixes();
     assert_stitched_sheet_thickens("open_box_6_flange", &flanged_box(), 1e-5, &BOTH_SIDES);
-    assert_stitched_sheet_thickens("open_box_6_flange_tol_025", &flanged_box(), 0.25, &BOTH_SIDES);
+    assert_stitched_sheet_thickens(
+        "open_box_6_flange_tol_025",
+        &flanged_box(),
+        0.25,
+        &BOTH_SIDES,
+    );
 }
 
 #[test]
@@ -383,32 +522,77 @@ fn thicken_stitched_flanged_box_skin_symmetric() {
 /// An open box half covered by a lid: the lid's free edge meets the walls' rims.
 fn partly_lidded_box() -> Vec<Body> {
     let mut patches = open_box_5();
-    patches.push(sheet(&[p(0., 0., 50.), p(50., 0., 50.), p(50., 80., 50.), p(0., 80., 50.)]));
+    patches.push(sheet(&[
+        p(0., 0., 50.),
+        p(50., 0., 50.),
+        p(50., 80., 50.),
+        p(0., 80., 50.),
+    ]));
     patches
 }
 
 #[test]
 fn thicken_stitched_partly_lidded_box_skin() {
     all_fixes();
-    assert_stitched_sheet_thickens("open_box_6_partial_top", &partly_lidded_box(), 1e-5, &[("+2", 2.0, false)]);
+    assert_stitched_sheet_thickens(
+        "open_box_6_partial_top",
+        &partly_lidded_box(),
+        1e-5,
+        &[("+2", 2.0, false)],
+    );
 }
 
 #[test]
 #[ignore = "open: -2 leaves 4 open and 2 non-manifold edges where the lid's free edge meets the walls (fails before the relief-slot fix too)"]
 fn thicken_stitched_partly_lidded_box_skin_other_side() {
     all_fixes();
-    assert_stitched_sheet_thickens("open_box_6_partial_top", &partly_lidded_box(), 1e-5, &[("-2", -2.0, false), ("sym 2", 2.0, true)]);
+    assert_stitched_sheet_thickens(
+        "open_box_6_partial_top",
+        &partly_lidded_box(),
+        1e-5,
+        &[("-2", -2.0, false), ("sym 2", 2.0, true)],
+    );
 }
 
 /// A tray with sloped walls and a flange along one of them.
 fn sloped_tray() -> Vec<Body> {
     vec![
-        sheet(&[p(0., 0., 0.), p(0., 80., 0.), p(100., 80., 0.), p(100., 0., 0.)]),
-        sheet(&[p(0., 0., 0.), p(100., 0., 0.), p(115., -15., 40.), p(-15., -15., 40.)]),
-        sheet(&[p(0., 80., 0.), p(-15., 95., 40.), p(115., 95., 40.), p(100., 80., 0.)]),
-        sheet(&[p(0., 0., 0.), p(-15., -15., 40.), p(-15., 95., 40.), p(0., 80., 0.)]),
-        sheet(&[p(100., 0., 0.), p(100., 80., 0.), p(115., 95., 40.), p(115., -15., 40.)]),
-        sheet(&[p(-15., -15., 40.), p(115., -15., 40.), p(115., -35., 40.), p(-15., -35., 40.)]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 80., 0.),
+            p(100., 80., 0.),
+            p(100., 0., 0.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(100., 0., 0.),
+            p(115., -15., 40.),
+            p(-15., -15., 40.),
+        ]),
+        sheet(&[
+            p(0., 80., 0.),
+            p(-15., 95., 40.),
+            p(115., 95., 40.),
+            p(100., 80., 0.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(-15., -15., 40.),
+            p(-15., 95., 40.),
+            p(0., 80., 0.),
+        ]),
+        sheet(&[
+            p(100., 0., 0.),
+            p(100., 80., 0.),
+            p(115., 95., 40.),
+            p(115., -15., 40.),
+        ]),
+        sheet(&[
+            p(-15., -15., 40.),
+            p(115., -15., 40.),
+            p(115., -35., 40.),
+            p(-15., -35., 40.),
+        ]),
     ]
 }
 
@@ -448,10 +632,22 @@ fn thicken_stitched_bent_box_skin() {
     .unwrap();
     let side_with_arc = |x: f64| -> Body {
         planar_faces(&[
-            Curve::Line { start: [x, 0.0, 0.0], end: [x, 80.0, 0.0] },
-            Curve::Line { start: [x, 80.0, 0.0], end: [x, 80.0, 50.0] },
-            Curve::Line { start: [x, 80.0, 50.0], end: [x, -20.0, 50.0] },
-            Curve::Line { start: [x, -20.0, 50.0], end: [x, -20.0, 20.0] },
+            Curve::Line {
+                start: [x, 0.0, 0.0],
+                end: [x, 80.0, 0.0],
+            },
+            Curve::Line {
+                start: [x, 80.0, 0.0],
+                end: [x, 80.0, 50.0],
+            },
+            Curve::Line {
+                start: [x, 80.0, 50.0],
+                end: [x, -20.0, 50.0],
+            },
+            Curve::Line {
+                start: [x, -20.0, 50.0],
+                end: [x, -20.0, 20.0],
+            },
             Curve::Arc {
                 center: [x, 0.0, 20.0],
                 axis: [1.0, 0.0, 0.0],
@@ -464,10 +660,25 @@ fn thicken_stitched_bent_box_skin() {
         .unwrap()
     };
     let curved_6 = vec![
-        sheet(&[p(0., 0., 0.), p(0., 80., 0.), p(100., 80., 0.), p(100., 0., 0.)]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 80., 0.),
+            p(100., 80., 0.),
+            p(100., 0., 0.),
+        ]),
         curved_bend,
-        sheet(&[p(0., -20., 20.), p(100., -20., 20.), p(100., -20., 50.), p(0., -20., 50.)]),
-        sheet(&[p(0., 80., 0.), p(0., 80., 50.), p(100., 80., 50.), p(100., 80., 0.)]),
+        sheet(&[
+            p(0., -20., 20.),
+            p(100., -20., 20.),
+            p(100., -20., 50.),
+            p(0., -20., 50.),
+        ]),
+        sheet(&[
+            p(0., 80., 0.),
+            p(0., 80., 50.),
+            p(100., 80., 50.),
+            p(100., 80., 0.),
+        ]),
         side_with_arc(0.0),
         side_with_arc(100.0),
     ];
@@ -483,18 +694,51 @@ fn thicken_stitched_twisted_lid_box_skin() {
     all_fixes();
     let (bilinear_top, _) = loft_sheet(
         &[
-            vec![Curve::Line { start: p(0., 0., 50.), end: p(50., 0., 55.) }],
-            vec![Curve::Line { start: p(0., 80., 50.), end: p(50., 80., 45.) }],
+            vec![Curve::Line {
+                start: p(0., 0., 50.),
+                end: p(50., 0., 55.),
+            }],
+            vec![Curve::Line {
+                start: p(0., 80., 50.),
+                end: p(50., 80., 45.),
+            }],
         ],
         1,
     )
     .unwrap();
     let bilinear_6 = vec![
-        sheet(&[p(0., 0., 0.), p(0., 80., 0.), p(100., 80., 0.), p(100., 0., 0.)]),
-        sheet(&[p(0., 0., 0.), p(100., 0., 0.), p(100., 0., 55.), p(50., 0., 55.), p(0., 0., 50.)]),
-        sheet(&[p(0., 80., 0.), p(0., 80., 50.), p(50., 80., 45.), p(100., 80., 45.), p(100., 80., 0.)]),
-        sheet(&[p(0., 0., 0.), p(0., 0., 50.), p(0., 80., 50.), p(0., 80., 0.)]),
-        sheet(&[p(100., 0., 0.), p(100., 80., 0.), p(100., 80., 45.), p(100., 0., 55.)]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 80., 0.),
+            p(100., 80., 0.),
+            p(100., 0., 0.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(100., 0., 0.),
+            p(100., 0., 55.),
+            p(50., 0., 55.),
+            p(0., 0., 50.),
+        ]),
+        sheet(&[
+            p(0., 80., 0.),
+            p(0., 80., 50.),
+            p(50., 80., 45.),
+            p(100., 80., 45.),
+            p(100., 80., 0.),
+        ]),
+        sheet(&[
+            p(0., 0., 0.),
+            p(0., 0., 50.),
+            p(0., 80., 50.),
+            p(0., 80., 0.),
+        ]),
+        sheet(&[
+            p(100., 0., 0.),
+            p(100., 80., 0.),
+            p(100., 80., 45.),
+            p(100., 0., 55.),
+        ]),
         bilinear_top,
     ];
     assert_stitched_sheet_thickens("bilinear_6", &bilinear_6, 1e-4, &BOTH_SIDES_AND_SYMMETRIC);
@@ -572,7 +816,10 @@ fn thicken_stitched_flat_blank_with_relief_slots() {
     assert!(!sewn.closed);
     let area = sewn.body.area(1e-4).unwrap();
     let blank = 429.0 * 245.0 + 289.0 * 245.0 + 2.0 * 288.0 * 140.0 + 2.0 * 428.0 * 140.0;
-    assert!((area - blank).abs() < 1e-6 * blank, "area {area} vs {blank}");
+    assert!(
+        (area - blank).abs() < 1e-6 * blank,
+        "area {area} vs {blank}"
+    );
     // the outline only, no seam left open
     let (rec, _) = sewn.body.to_record().unwrap();
     let open_len: f64 = sewn
@@ -588,15 +835,94 @@ fn thicken_stitched_flat_blank_with_relief_slots() {
         .sum();
     // the blank's outline: its bounding box's perimeter plus both sides of the 2 relief slots
     let outline = 2.0 * (718.0 + 525.0) + 4.0 * 140.0;
-    assert!((open_len - outline).abs() < 1e-6 * outline, "open edges {open_len:.6} long, the outline is {outline}");
-    for (label, t, sym) in [("-3", -3.0, false), ("+3", 3.0, false), ("sym 3", 3.0, true)] {
+    assert!(
+        (open_len - outline).abs() < 1e-6 * outline,
+        "open edges {open_len:.6} long, the outline is {outline}"
+    );
+    for (label, t, sym) in [
+        ("-3", -3.0, false),
+        ("+3", 3.0, false),
+        ("sym 3", 3.0, true),
+    ] {
         let copy = sewn.body.copy().unwrap();
         drop(session::take_failure_detail());
         let res = thicken(&copy, t, sym);
-        assert!(res.is_ok(), "[{label}] {res:?} ({:?})", session::take_failure_detail());
-        assert!(copy.is_manifold_solid().unwrap(), "[{label}] not a closed solid");
+        assert!(
+            res.is_ok(),
+            "[{label}] {res:?} ({:?})",
+            session::take_failure_detail()
+        );
+        assert!(
+            copy.is_manifold_solid().unwrap(),
+            "[{label}] not a closed solid"
+        );
         let vol = copy.volume(1e-4).unwrap();
         let want = blank * 3.0;
-        assert!((vol - want).abs() < 1e-6 * want, "[{label}] volume {vol:.3} vs {want:.3}");
+        assert!(
+            (vol - want).abs() < 1e-6 * want,
+            "[{label}] volume {vol:.3} vs {want:.3}"
+        );
+    }
+}
+
+/// Which side of z = 0 a sheet in z = 0 thickened by 0.5 lies on: +1 above, -1 below.
+fn thickened_side(body: &Body) -> f64 {
+    use solidcore_ops::offset::thicken;
+    let copy = body.copy().unwrap();
+    thicken(&copy, 0.5, false).unwrap();
+    let (rec, _) = copy.to_record().unwrap();
+    let z = rec.vertices.iter().map(|v| v.point[2]);
+    let (lo, hi) = z.fold((0.0_f64, 0.0_f64), |(lo, hi), z| (lo.min(z), hi.max(z)));
+    assert!((hi - lo - 0.5).abs() < 1e-9, "a 0.5 slab, not {lo}..{hi}");
+    if hi > 0.25 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// The unit square in z = 0 whose lower x is `x0`, wound counter-clockwise from above when
+/// `up`, else clockwise: its front the other way.
+fn wound_square(x0: f64, up: bool) -> Body {
+    let x1 = x0 + 1.0;
+    let mut corners = vec![p(x0, 0., 0.), p(x1, 0., 0.), p(x1, 1., 0.), p(x0, 1., 0.)];
+    if !up {
+        corners.reverse();
+    }
+    sheet(&corners)
+}
+
+/// An open stitched sheet faces the way its first body faces, whatever the others' fronts: the
+/// orientation only makes the faces agree, and it once kept the second patch's side of three
+/// (an imported blank stitched from patches of two sketches then thickened to the wrong side).
+#[test]
+fn an_open_stitched_sheet_faces_the_way_its_first_body_faces() {
+    all_fixes();
+    let up = thickened_side(&wound_square(0.0, true));
+    let down = thickened_side(&wound_square(0.0, false));
+    assert_eq!(up, -down, "the two windings face opposite ways");
+    let (a, b, c) = (
+        wound_square(0.0, true),
+        wound_square(1.0, false),
+        wound_square(2.0, false),
+    );
+    for (order, first) in [
+        (vec![&a, &b, &c], up),
+        (vec![&a, &c, &b], up),
+        (vec![&b, &a, &c], down),
+        (vec![&c, &b, &a], down),
+    ] {
+        let sewn = sew(&order, 1e-6).unwrap();
+        assert!(!sewn.closed);
+        assert_eq!(
+            sewn.body.counts().unwrap()[0],
+            3,
+            "three faces sewn into one sheet"
+        );
+        assert_eq!(
+            thickened_side(&sewn.body),
+            first,
+            "the sheet faces its first body's way"
+        );
     }
 }

@@ -35,6 +35,7 @@
 
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
+use solidcore::query::api_queries::face_normal_at_edge;
 use solidcore::query::brep::BrepQuery;
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
@@ -48,11 +49,13 @@ use solidcore::topology::brep::p5::{
     find_and_set_infinite_region, remove_topological_edges_and_vertices,
     remove_topological_joins_between_curves,
 };
+use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::topology::brep::validation::{validate_and_update_tolerances, CheckLevel};
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
+use solidcore::Vec3;
 
 use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status;
@@ -117,12 +120,32 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool) -> Result<(Body, bool)> 
         } else if let Err(e) = fill_closed_shell(k, &mut b) {
             return Ok(Err(status(e)));
         }
+        // an open sheet faces the way its first face came in: the orientation only makes the
+        // faces agree across their shared edges, and which of them keeps its side is the
+        // kernel's choice (three coplanar patches came out facing the second one's way)
+        let front = if lamina == 0 {
+            None
+        } else {
+            first_face_front(k, &mut b)?
+        };
         let oriented = with_kernel_callbacks(k, &mut b, |k, b, env| {
             let mut marks = Marks::default();
             orient_trimmed_surfaces(k, b, env, &mut marks, true, lamina != 0, None)
         });
         if let Err(e) = oriented {
             return Ok(Err(status(e)));
+        }
+        if let Some((f, e, n)) = front {
+            if let Some(now) = face_front_at(k, &mut b, f, e)? {
+                if now.dot(n) < 0.0 {
+                    match turn_over_sheet(k, &mut b) {
+                        // a body with a closed shell besides the sheet is refused before anything
+                        // turns: it keeps the side the orientation gave it
+                        Ok(()) | Err(solidcore::SolidError::Unsupported { .. }) => {}
+                        Err(e) => return Ok(Err(status(e))),
+                    }
+                }
+            }
         }
         if cover {
             if let Err(e) = cover_widest_tolerance(k, &mut b) {
@@ -133,6 +156,43 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool) -> Result<(Body, bool)> 
         let closed = lamina == 0 && is_manifold_solid(&b)?;
         Ok(Ok((Body::new(b), closed)))
     })?
+}
+
+/// The first face of `b` (the first body's, as [`gather`] puts it first), an edge of it and its
+/// front's normal at that edge ([`face_front_at`]); None for a body with no such face.
+fn first_face_front(k: &Kernel, b: &mut Brep) -> solidcore::Result<Option<(FaceId, EdgeId, Vec3)>> {
+    // the sewing merged edges away: the loops are read from the topology as it is now
+    b.refresh_cached_topology();
+    let Some(&f) = b.face_list().first() else {
+        return Ok(None);
+    };
+    let Some(e) = face_p2::loops(b, f, false, None)?
+        .into_iter()
+        .filter_map(|l| {
+            b.loop_(l)
+                .ok()
+                .map(|l| l.edges.iter().map(|e| e.edge).collect::<Vec<_>>())
+        })
+        .flatten()
+        .find(|&e| b.edge(e).is_ok())
+    else {
+        return Ok(None);
+    };
+    Ok(face_front_at(k, b, f, e)?.map(|n| (f, e, n)))
+}
+
+/// The unit normal of face `f`'s front (its upward use) at the middle of its edge `e`; None
+/// when the face has no upward use.
+fn face_front_at(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    e: EdgeId,
+) -> solidcore::Result<Option<Vec3>> {
+    let Some(fu) = face_p2::upward_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    Ok(Some(face_normal_at_edge(k, b, e, f, fu)?.normal.value))
 }
 
 /// Copies of `bodies` put in one body, unsewn: the first copied, the others merged into it
