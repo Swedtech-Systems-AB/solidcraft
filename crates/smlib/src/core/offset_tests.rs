@@ -148,6 +148,16 @@ fn unsupported_offset_refusals_keep_their_reason() {
     assert!(error.to_string().contains(why), "{error}");
 }
 
+#[test]
+fn thicken_not_solid_keeps_the_step_that_failed() {
+    use solidcore_ops::Error as Ops;
+    let step = "thicken: the sheet and its offset walls did not close into a solid: 2 open edge(s)".to_owned();
+    let e = super::offset::thicken_error("smlib_thicken", Ops::NotSolid, Some(step.clone()));
+    assert_eq!(e, Error::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic: step.clone() });
+    assert!(e.to_string().contains(&step), "{e}");
+    assert_eq!(super::offset::thicken_error("smlib_thicken", Ops::NotSolid, None), Error::NotSolid);
+}
+
 /// How near a pick point must be.
 const TOL: f64 = 0.01;
 

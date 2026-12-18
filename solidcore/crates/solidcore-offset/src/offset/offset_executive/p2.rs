@@ -2910,8 +2910,15 @@ impl OffsetExecutive {
             // refresh regions, set void flags by infinite-region identity, then
             // transfer result ownership and clear the executive temporary.
             // WR-455 (#855; tangency-labs/smlib@601d804): [`stitch_merged_offset`].
-            let to_be_solid = self.create_offset_solid() || brep_is_manifold_solid(original)?;
-            stitch_merged_offset(kernel, &mut result, to_be_solid)?;
+            let input_is_solid = brep_is_manifold_solid(original)?;
+            let to_be_solid = self.create_offset_solid() || input_is_solid;
+            // a thickened sheet's offset stays open along the sheet's rim (`SheetRim`)
+            let rim = if self.create_offset_solid() && !input_is_solid {
+                Some(SheetRim::of(original)?)
+            } else {
+                None
+            };
+            stitch_merged_offset(kernel, &mut result, to_be_solid, rim.as_ref())?;
             // WR-667 (tangency-labs/smlib@37af643): an inset keeps the regions that are
             // cavity, not every finite region (upstream's TODO here: "we will need to
             // select regions to keep"). Where the body is no thicker than the wall, the
@@ -5691,7 +5698,14 @@ fn shell_difference_with(
 ///   only drops regions after it.
 ///
 /// An offset sheet is never widened: welding its lamina edges at up to a 200th of its
-/// size could close its slots.
+/// size could close its slots. Nor is a thickened sheet's offset (its side walls ruled from
+/// the sheet's rim) whose only lamina edges after the one pass lie along the sheet's rim
+/// (`rim`, [`SheetRim`]): the sheet itself closes them once `shell_brep` merges it in, and
+/// widening there welded the rim's own edges together where they come within the widened
+/// tolerance (a sheet-metal blank's 2 mm relief slot, 889 mm across the blank: the slot's two
+/// sides welded into one, the sheet then left with lamina edges, not a solid). A thickened
+/// sheet with any other edge still open (its walls too short to meet at the body's
+/// tolerance) widens as before.
 ///
 /// # Errors
 ///
@@ -5704,6 +5718,7 @@ pub(crate) fn stitch_merged_offset(
     kernel: &mut Kernel,
     result: &mut Brep,
     to_be_solid: bool,
+    rim: Option<&SheetRim>,
 ) -> Result<()> {
     let mut callback = DefaultStitchCallback::new();
     let mut one_pass = Stitch::new(&mut callback, result.tolerance(), true, false);
@@ -5713,6 +5728,11 @@ pub(crate) fn stitch_merged_offset(
     one_pass.do_stitching(kernel, result, None, None, MinGapRequest::default())?;
     if !to_be_solid || brep_is_closed_manifold(result)? {
         return Ok(());
+    }
+    if let Some(rim) = rim {
+        if rim.runs_along_every_lamina_edge_of(result)? {
+            return Ok(());
+        }
     }
     let infinite = result.infinite_region();
     let closes_a_region = bp1::regions(result, None)?
@@ -5747,6 +5767,64 @@ pub(crate) fn stitch_merged_offset(
         ));
     }
     Ok(())
+}
+
+/// The rim of a sheet being thickened (`create_offset_solid` on an input that is no
+/// solid): the ends of each of its lamina edges, with how near an edge's ends must come to
+/// them to run along it. A thickened sheet's side walls are ruled from these edges to their
+/// offsets, so its offset stays open along them until `shell_brep` merges the sheet in
+/// ([`stitch_merged_offset`]).
+pub(crate) struct SheetRim {
+    edges: Vec<(Vec3, Vec3, f64)>,
+}
+
+impl SheetRim {
+    /// The rim of `sheet`: its lamina edges with both ends (a lamina edge without a vertex
+    /// at an end is left out, so nothing is taken to run along it).
+    pub(crate) fn of(sheet: &Brep) -> Result<Self> {
+        let mut edges = Vec::new();
+        for e in bp1::edges(sheet, None)? {
+            if !eu::edge_is_lamina(sheet, e)? {
+                continue;
+            }
+            if let Some((a, z)) = edge_ends(sheet, e)? {
+                let reach = sheet.tolerance().max(crate::topology::edge::tolerance(sheet, e)?);
+                edges.push((a, z, reach));
+            }
+        }
+        Ok(Self { edges })
+    }
+
+    /// Whether each lamina edge of `b` runs from one end of a rim edge to its other end,
+    /// both ends within the two edges' tolerances (an edge with an end missing does not).
+    fn runs_along_every_lamina_edge_of(&self, b: &Brep) -> Result<bool> {
+        for e in bp1::edges(b, None)? {
+            if !eu::edge_is_lamina(b, e)? {
+                continue;
+            }
+            let Some((p, q)) = edge_ends(b, e)? else {
+                return Ok(false);
+            };
+            let own = b.tolerance().max(crate::topology::edge::tolerance(b, e)?);
+            let along = self.edges.iter().any(|&(a, z, reach)| {
+                let near = |x: Vec3, y: Vec3| x.distance(y) <= reach + own;
+                (near(p, a) && near(q, z)) || (near(p, z) && near(q, a))
+            });
+            if !along {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The points of `e`'s start and end vertices, `None` without either.
+fn edge_ends(b: &Brep, e: EdgeId) -> Result<Option<(Vec3, Vec3)>> {
+    use crate::topology::edge::{end_vertex, start_vertex};
+    let (Some(a), Some(z)) = (start_vertex(b, e)?, end_vertex(b, e)?) else {
+        return Ok(None);
+    };
+    Ok(Some((b.vertex(a)?.point, b.vertex(z)?.point)))
 }
 
 /// The topology a widening stitch left: what [`stitch_merged_offset`] compares its
@@ -9446,7 +9524,7 @@ mod tests {
         };
         let mut k = Kernel::default();
         let (mut b, gap) = build(&mut k);
-        stitch_merged_offset(&mut k, &mut b, true).unwrap();
+        stitch_merged_offset(&mut k, &mut b, true, None).unwrap();
         crate::topology::brep::p5::make_manifold(&mut k, &mut b, None, false).unwrap();
         assert!(brep_is_manifold_solid(&b).unwrap());
         assert_eq!(bp1::faces(&b, None).unwrap().len(), 12);
@@ -9468,7 +9546,7 @@ mod tests {
         // as a sheet's offset: the one pass only, so the main box stays open
         let mut k = Kernel::default();
         let (mut b, _) = build(&mut k);
-        stitch_merged_offset(&mut k, &mut b, false).unwrap();
+        stitch_merged_offset(&mut k, &mut b, false, None).unwrap();
         assert!(!brep_is_closed_manifold(&b).unwrap());
         assert_eq!(bp1::faces(&b, None).unwrap().len(), 12);
     }
