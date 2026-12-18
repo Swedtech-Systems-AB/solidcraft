@@ -934,14 +934,69 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         if symmetric {
             match offset_brep_simple(k, b, offset_options(back)) {
                 Ok(moved) => *b = moved,
-                Err(e) => return Ok(Err(status(e, &in_list(b)))),
+                Err(e) => {
+                    crate::session::note_failure_detail(format!(
+                        "thicken: moving the sheet back by half the thickness ({back} mm) failed: {e}"
+                    ));
+                    return Ok(Err(status(e, &in_list(b))));
+                }
             }
         }
         match shell_brep_full(k, b, thickness, &[]) {
-            Ok(made) => replace_closed(k, b, made, expect),
-            Err(e) => Ok(Err(status(e, &in_list(b)))),
+            Ok(made) => {
+                let open = if is_manifold_solid(&made)? { None } else { Some(not_closed(&made)?) };
+                let r = replace_closed(k, b, made, expect)?;
+                if let (Err(_), Some(open)) = (&r, open) {
+                    crate::session::note_failure_detail(format!(
+                        "thicken: the sheet and its offset walls did not close into a solid: {open}"
+                    ));
+                }
+                Ok(r)
+            }
+            Err(e) => {
+                crate::session::note_failure_detail(format!(
+                    "thicken: offsetting the sheet by {thickness} mm and walling its rim failed: {e}"
+                ));
+                Ok(Err(status(e, &in_list(b))))
+            }
         }
     })?
+}
+
+/// What keeps `made` from being a closed solid, in words: its edges on one face (open) and on
+/// more than two (non-manifold), each count with the point of the first such edge's start, or
+/// that every edge is between two faces and it encloses no region.
+fn not_closed(made: &Brep) -> solidcore::Result<String> {
+    use solidcore::topology::brep::p1 as bp1;
+    use solidcore::topology::edge;
+    let mut open = (0_usize, None);
+    let mut many = (0_usize, None);
+    for e in bp1::edges(made, None)? {
+        let tally = match edge::faces(made, e, None)?.len() {
+            2 => continue,
+            0 | 1 => &mut open,
+            _ => &mut many,
+        };
+        tally.0 += 1;
+        if tally.1.is_none() {
+            tally.1 = match edge::start_vertex(made, e)? {
+                Some(v) => Some(made.vertex(v)?.point),
+                None => None,
+            };
+        }
+    }
+    let at = |p: Option<Vec3>| p.map_or_else(String::new, |p| format!(" (one at {:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
+    let mut why = Vec::new();
+    if open.0 > 0 {
+        why.push(format!("{} open edge(s){}", open.0, at(open.1)));
+    }
+    if many.0 > 0 {
+        why.push(format!("{} edge(s) on more than two faces{}", many.0, at(many.1)));
+    }
+    if why.is_empty() {
+        why.push(format!("its {} faces enclose no region", made.face_list().len()));
+    }
+    Ok(why.join(", "))
 }
 
 /// The closed single-shell sheet `body` thickened into a hollow two-shell solid by `thickness`
