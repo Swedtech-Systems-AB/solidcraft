@@ -600,4 +600,3 @@ fn thicken_stitched_flat_blank_with_relief_slots() {
         assert!((vol - want).abs() < 1e-6 * want, "[{label}] volume {vol:.3} vs {want:.3}");
     }
 }
-
