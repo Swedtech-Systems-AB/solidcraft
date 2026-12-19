@@ -1266,6 +1266,69 @@ fn make_faceuse_attempt_with_precomputed(
 /// be bounded as they stand.
 const CARRY_PIECES: usize = crate::query::curve_surface_gap::MAX_PIECES;
 
+/// Whether an end of edge `e` of `b` lies at a pole of a face of it (a pole point of the
+/// face's surface within the vertex's and the edge's tolerances), or a face's poles cannot be
+/// found (then it is taken to).
+fn ends_at_a_pole(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    let reach = b.edge(e)?.tolerance;
+    let mut ends = Vec::new();
+    let (v0, v1) = edge::start_end_vertices(b, e)?;
+    for v in [v0, v1].into_iter().flatten() {
+        ends.push((
+            crate::topology::vertex::point(b, v)?,
+            crate::topology::vertex::tolerance(b, v)? + reach,
+        ));
+    }
+    for eu_id in edge::edgeuses(b, e, None, None)? {
+        let Some(f) = eu::face(b, eu_id)? else {
+            continue;
+        };
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let found = match surface.get_singularities(k, true, false) {
+            Ok(s) => s,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => return Ok(true),
+        };
+        if found.singular == 0 {
+            continue;
+        }
+        let Some(poles) = found.pole_points else {
+            return Ok(true);
+        };
+        for (bit, pole) in [1_u32, 2, 4, 8].into_iter().zip(poles) {
+            if found.singular & bit != 0
+                && ends.iter().any(|&(p, within)| {
+                    let d = p.distance(pole);
+                    d <= within || d.is_nan()
+                })
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `surface` has a singular side (a pole: a side the surface maps to one point, as a
+/// sphere's or a cone's apex), or its singular sides cannot be found (then it is taken to).
+fn has_singular_side(k: &Kernel, surface: &Surface) -> Result<bool> {
+    match surface.get_singularities(k, false, false) {
+        Ok(s) => Ok(s.singular != 0),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(true),
+    }
+}
+
+/// A carried trim's gate: the new edge's tolerance, and whether the edge is one the
+/// intersection made on a pole-free curved analytic surface (carried only on a proved bound).
+#[derive(Clone, Copy, Debug)]
+struct TrimCarryCheck {
+    tol: f64,
+    newly_carried: bool,
+}
+
 /// Not upstream (tangency-labs/solidcore#488, the fork's
 /// `sm_CopyUVTrimCurvesOfOtherFace`; WR-361): gives the
 /// edge uses of `new_face`, just made in `brep` from the other operand's face use
@@ -1274,7 +1337,9 @@ const CARRY_PIECES: usize = crate::query::curve_surface_gap::MAX_PIECES;
 /// the new edge is the primary mate of the other edge that `MergeEdge` copied from it
 /// (one of [`Relations::copied_edges`]: the other operand's own edge, not one the
 /// intersection made or related, unless the other's trim ends at a singularity of the
-/// surface, where no drop of the edge can find the parameter), runs on a copy of its curve
+/// surface, where no drop of the edge can find the parameter, or the surface is a
+/// pole-free curved analytic one (a cylinder, a torus) and the trim's gap from the edge at
+/// equal parameters is proved within the edge's tolerance), runs on a copy of its curve
 /// (the same definition, [`Curve::same_definition`](crate::curve::curve::Curve::same_definition):
 /// a closed curve run the other way round, or a re-fit, is not one) over the same
 /// interval, has at least the other edge's tolerance, and the
@@ -1329,7 +1394,7 @@ fn copy_uv_trim_curves_of_other_face(
              though it was made from one primary edge use for each of the other face's",
         ));
     }
-    let mut candidates: Vec<(EdgeuseId, EdgeuseId, Option<f64>)> =
+    let mut candidates: Vec<(EdgeuseId, EdgeuseId, Option<TrimCarryCheck>)> =
         Vec::with_capacity(other_uses.len());
     for (other_eu, new_eu) in other_uses.into_iter().zip(new_uses) {
         let Some(trim) = eu::uv_trim_curve(other, other_eu)?.0 else {
@@ -1357,33 +1422,49 @@ fn copy_uv_trim_curves_of_other_face(
                 )?;
             }
         }
-        // On an analytic surface, only the other operand's own edges, which MergeEdge
-        // copied: an edge the intersection made or related has the intersector's UV curve
-        // on the other face, an approximation that can lie farther from the exact curve
-        // than the trim MakeFace drops from the edge through the surface's analytic
-        // parameterisation (#17896: a torus cut by a box's planes, 9.6e-7 off the plane
-        // against 7.1e-8), so it keeps MakeFace's trim. On a free-form surface the
-        // intersector's UV curve is its own trace on that surface, the curve the edge was
-        // fitted from, and the drop is a second fit of it (an iterative inversion onto the
-        // surface, refitted), which comes out with near-cusps where the trace has none
-        // (solidcraft#2992: the blades lofted onto a disk, nine trims with radii of
-        // curvature under SMLib's check's bound), so the edge takes the trace. Also on an
-        // analytic surface where that UV curve ends at a singularity (a sphere's pole):
-        // there the surface maps a whole side of its domain to one point, so the edge's
-        // end gives no parameter to drop to, and the drop's trim comes out with coincident
-        // control points and a cusp, where the intersector's trace took the parameter the
-        // curve runs into the singularity at (#17896: a ball cut with its poles on a roll's
-        // face)
+        // The edge takes the other face's trim (the intersector's UV curve, or the imprint's
+        // drop of this very edge curve onto this surface) on a free-form surface and on an
+        // analytic one without a pole and other than a plane (a cylinder, a torus). Left
+        // without it, the first reader that evaluates the edge in UV (`is_topological` in the
+        // post process, a vertex's sectors) dropped the curve onto the surface again: a third
+        // of a cut of a weld bead by a tube. There the carried trim may lie a little farther
+        // from the exact curve than a fresh drop through the analytic parameterisation
+        // (#17896: 9.6e-7 against 7.1e-8 off a box's plane), well within the edge's
+        // tolerance, which the gates below require: the edge as tolerant as the other's, the
+        // same interval and curve, and the trim's gap from the edge at equal parameters
+        // proved within the edge's tolerance (`trim_same_parameter_deviation_bound`; a pair
+        // with no exact data to bound keeps the drop). A plane's drop is its exact projection,
+        // as cheap as the copy, and the mesher's crescents rely on it. On a surface with a
+        // pole (a sphere, a cone) the two trims differ in how the face's loops pass the pole,
+        // which decides the face's pole vertex: there the edge keeps the drop, unless the
+        // curve ends at the pole (#17896: a ball cut with its poles on a roll's face), where
+        // the drop has no parameter to end at and the trace's is the one to keep.
         let Some(surface) = brep.face(new_face)?.surface.as_ref() else {
             continue;
         };
-        if surface.is_analytic()? && !relations.copied_edges.contains(&new_edge) {
+        let made = !relations.copied_edges.contains(&new_edge);
+        // (an intersection edge on a pole-free curved analytic surface, whose trim is carried
+        // only on the proved gap below)
+        let newly_carried =
+            made && surface.is_analytic()? && !plane && !has_singular_side(k, surface)?;
+        // (an edge ending at a pole of a face of either operand passes where the faces' loops
+        // decide their pole vertices: it keeps the drop, as before; the near-tangent band of
+        // a cylinder through a ball's poles left a ball's face without its pole vertex)
+        if made
+            && surface.is_analytic()?
+            && !plane
+            && !has_singular_side(k, surface)?
+            && (ends_at_a_pole(k, brep, new_edge)? || ends_at_a_pole(k, other, other_edge)?)
+        {
+            continue;
+        }
+        if surface.is_analytic()? && made && (plane || has_singular_side(k, surface)?) {
             let interval = other.edge(other_edge)?.interval;
             let mut singular_end = false;
             for (t, from_left) in [(interval.min(), false), (interval.max(), true)] {
                 // An end the trim or the surface cannot evaluate (an error, or a failed
                 // status, which reads singular in no direction) is not a singular end: the
-                // edge keeps MakeFace's trim, as it did before this exception
+                // edge keeps MakeFace's trim
                 let Some(p) = trim
                     .evaluate(k, t, 0, from_left, false)
                     .ok()
@@ -1434,106 +1515,126 @@ fn copy_uv_trim_curves_of_other_face(
         if plane && matches!(new_curve.kind(), CurveKind::Line(_)) {
             continue;
         }
-        let check_tol = relations
-            .copied_edges
-            .contains(&new_edge)
-            .then_some(new_record.tolerance);
-        candidates.push((other_eu, new_eu, check_tol));
+        // Not upstream (WR-450, #18923): on the other operand's own edge, which MergeEdge
+        // copied, the trim stands for MakeFace's, which is dropped from the edge's curve at
+        // the edge's own parameters, and every reader pairs it with the edge's other trims at
+        // one edge parameter (a volume enclosure's strips, a vertex's sectors). Nothing proves
+        // the other operand's trim does: an edge's tolerance covers its trims' distance from
+        // it as curves, not how far their parameters slip along it, and the other operand's
+        // trims come from its own operations (fillet1019's corner round extended for a
+        // defeature, kept as its B-spline: a trim within 4.2e-4 of its edge, tolerance
+        // 4.3e-4, but 5.9e-3 from it at equal parameters, which held the volume enclosure's
+        // strips there 5.9e-3 wide). So where the pair's exact data bound it, it is carried
+        // only where its same-parameter gap is proved within the new edge's tolerance
+        // (`trim_same_parameter_deviation_bound`, enclosed over the whole interval: no sample
+        // decides it); elsewhere the edge keeps MakeFace's trim. An edge MergeEdge did not
+        // copy (one the intersection made or related) on a free-form surface, or at a
+        // singular end, is not gated, and its carry stays unproved: the intersector fitted
+        // the edge's curve from that trace at the trace's own parameters, so the trace is the
+        // curve's source rather than a stand-in for it (solidcraft#2992's traces lie up to
+        // 1.07e-5 from their edges at equal parameters, at the fit's tolerance 1e-5, and
+        // MakeFace's re-fit of them is the cusped trim the carry is there to avoid). One the
+        // intersection made on a cylinder or a torus (`newly_carried`) is gated here as a
+        // copied edge is, and with no exact data to bound it keeps the drop
+        let check = (!made || newly_carried).then_some(TrimCarryCheck {
+            tol: new_record.tolerance,
+            newly_carried,
+        });
+        candidates.push((other_eu, new_eu, check));
     }
 
-    // Not upstream (WR-450, #18923): on the other operand's own edge, which MergeEdge
-    // copied, the trim stands for MakeFace's, which is dropped from the edge's curve at
-    // the edge's own parameters, and every reader pairs it with the edge's other trims at
-    // one edge parameter (a volume enclosure's strips, a vertex's sectors). Nothing proves
-    // the other operand's trim does: an edge's tolerance covers its trims' distance from
-    // it as curves, not how far their parameters slip along it, and the other operand's
-    // trims come from its own operations (fillet1019's corner round extended for a
-    // defeature, kept as its B-spline: a trim within 4.2e-4 of its edge, tolerance
-    // 4.3e-4, but 5.9e-3 from it at equal parameters, which held the volume enclosure's
-    // strips there 5.9e-3 wide). So where the pair's exact data bound it, it is carried
-    // only where its same-parameter gap is proved within the new edge's tolerance
-    // (`trim_same_parameter_deviation_bound`, enclosed over the whole interval: no sample
-    // decides it); elsewhere the edge keeps MakeFace's trim. An edge MergeEdge did not
-    // copy (one the intersection made or related, carried above only on a free-form
-    // surface or at a singular end) is not gated, and its carry stays unproved.
+    // The gated candidates' bounds are independent reads of the two operands, so they are
+    // worked out beside each other and consumed in candidate order (the same carries and the
+    // same counters as one after another).
     let mut keep = vec![true; candidates.len()];
-    let mut to_check: Vec<(usize, EdgeuseId, EdgeuseId, f64)> = Vec::new();
-    for (i, &(other_eu, new_eu, check_tol)) in candidates.iter().enumerate() {
-        let Some(tol) = check_tol else {
+    let mut to_check: Vec<(usize, EdgeuseId, EdgeuseId, TrimCarryCheck)> = Vec::new();
+    for (i, &(other_eu, new_eu, check)) in candidates.iter().enumerate() {
+        let Some(check) = check else {
             continue;
         };
         // The checks above require an unchanged parameterization, interval
         // and curve definition. Only an exact tolerance match on the same
-        // source trim makes the precomputed bound apply to this copied edge.
-        if let Some((ok, counted)) = precomputed
-            .as_deref_mut()
-            .and_then(|p| p.trim_checks.remove(&(other_eu, tol.to_bits())))
-        {
-            k.work_counters.add_counted(&counted);
-            if let Some(slot) = keep.get_mut(i) {
-                *slot = ok;
-            }
-            continue;
-        }
-        to_check.push((i, other_eu, new_eu, tol));
-    }
-    let mut parallel_done = false;
-    if to_check.len() >= 2 && !crate::beside::declines(k) {
-        let brep_ref: &Brep = brep;
-        if let Some(made) =
-            crate::beside::work_beside(k, to_check.len(), |wk, idx| -> Result<bool> {
-                let Some(&(_, other_eu, new_eu, tol)) = to_check.get(idx) else {
-                    return Ok(true);
-                };
-                let Some(trim) = eu::uv_trim_curve(other, other_eu)?.0 else {
-                    return Ok(false);
-                };
-                let gap = crate::topology::edgeuse::p3::trim_same_parameter_deviation_bound(
-                    wk,
-                    brep_ref,
-                    new_eu,
-                    trim,
-                    tol,
-                    [tol, tol],
-                    Some(CARRY_PIECES),
-                )?;
-                Ok(!gap.is_some_and(|g| g.is_nan() || g > tol))
-            })
-        {
-            for (idx, (res, counted)) in made.into_iter().enumerate() {
+        // source trim makes the precomputed bound apply to this copied edge
+        // (precomputed for copied edges only: an intersection edge's verdict
+        // also needs whether a bound exists at all).
+        if !check.newly_carried {
+            if let Some((ok, counted)) = precomputed
+                .as_deref_mut()
+                .and_then(|p| p.trim_checks.remove(&(other_eu, check.tol.to_bits())))
+            {
                 k.work_counters.add_counted(&counted);
-                let ok = res?;
-                if let Some(&(cand_i, _, _, _)) = to_check.get(idx) {
-                    if let Some(slot) = keep.get_mut(cand_i) {
-                        *slot = ok;
-                    }
-                }
-            }
-            parallel_done = true;
-        }
-    }
-    if !parallel_done {
-        for &(cand_i, other_eu, new_eu, tol) in &to_check {
-            let Some(trim) = eu::uv_trim_curve(other, other_eu)?.0 else {
-                if let Some(slot) = keep.get_mut(cand_i) {
-                    *slot = false;
+                if let Some(slot) = keep.get_mut(i) {
+                    *slot = ok;
                 }
                 continue;
-            };
-            let gap = crate::topology::edgeuse::p3::trim_same_parameter_deviation_bound(
-                k,
-                &*brep,
-                new_eu,
-                trim,
-                tol,
-                [tol, tol],
-                Some(CARRY_PIECES),
-            )?;
-            if gap.is_some_and(|g| g.is_nan() || g > tol) {
-                if let Some(slot) = keep.get_mut(cand_i) {
-                    *slot = false;
-                }
             }
+        }
+        to_check.push((i, other_eu, new_eu, check));
+    }
+    let carries = |wk: &Kernel,
+                   brep_ref: &Brep,
+                   other_eu: EdgeuseId,
+                   new_eu: EdgeuseId,
+                   check: TrimCarryCheck|
+     -> Result<bool> {
+        let Some(trim) = eu::uv_trim_curve(other, other_eu)?.0 else {
+            return Ok(false);
+        };
+        let tol = check.tol;
+        let gap = crate::topology::edgeuse::p3::trim_same_parameter_deviation_bound(
+            wk,
+            brep_ref,
+            new_eu,
+            trim,
+            tol,
+            [tol, tol],
+            Some(CARRY_PIECES),
+        )?;
+        // (`None` is a pair with no exact data to bound it from (a UV line, whose
+        // rounding moves its parameters; a surface without an exact net; a curve on a
+        // surface): it is carried as before, unproved either way. A pair with exact data
+        // is carried only on a bound within the tolerance: one not enclosed is
+        // `Some(INFINITY)`, and a NaN bound proves nothing)
+        if gap.is_some_and(|g| g.is_nan() || g > tol) {
+            return Ok(false);
+        }
+        // (an intersection edge's trim carried on a cylinder or a torus is carried only on
+        // a bound: a pair with no exact data keeps the drop, as before)
+        Ok(!(check.newly_carried && gap.is_none()))
+    };
+    let mut verdicts: Option<Vec<bool>> = None;
+    if to_check.len() >= 2 && !crate::beside::declines(k) {
+        let brep_ref: &Brep = brep;
+        if let Some(made) = crate::beside::work_beside(k, to_check.len(), |wk, idx| {
+            let Some(&(_, other_eu, new_eu, check)) = to_check.get(idx) else {
+                return Ok(false);
+            };
+            carries(wk, brep_ref, other_eu, new_eu, check)
+        }) {
+            let mut out = Vec::with_capacity(made.len());
+            for (res, counted) in made {
+                k.work_counters.add_counted(&counted);
+                out.push(res?);
+            }
+            verdicts = Some(out);
+        }
+    }
+    let verdicts = match verdicts {
+        Some(v) => v,
+        None => {
+            let mut out = Vec::with_capacity(to_check.len());
+            for &(_, other_eu, new_eu, check) in &to_check {
+                out.push(carries(k, brep, other_eu, new_eu, check)?);
+            }
+            out
+        }
+    };
+    for (&(cand_i, _, _, check), ok) in to_check.iter().zip(verdicts) {
+        if let Some(slot) = keep.get_mut(cand_i) {
+            *slot = ok;
+        }
+        if ok && check.newly_carried {
+            k.work_counters.add_intersection_trim_carried();
         }
     }
 
