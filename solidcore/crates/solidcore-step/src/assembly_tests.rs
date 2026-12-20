@@ -2737,3 +2737,14 @@ fn parallel_face_pcurves_plane_pctol_only_and_multiwave_match_serial() {
         assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
     }
 }
+
+#[test]
+fn among_workers_keeps_step_workers_out_of_kernel_beside_pool() {
+    let k = solidcore::Kernel::default();
+    if solidcore::works_alone(&k) {
+        return;
+    }
+    let alone = solidcore::among_workers(|| solidcore::works_alone(&k) && solidcore::work_out_beside(&k, 8, |_, i| i).is_none());
+    assert!(alone);
+    assert!(!solidcore::works_alone(&k));
+}
