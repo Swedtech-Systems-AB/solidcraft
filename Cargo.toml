@@ -430,6 +430,14 @@ opt-level = 0
 opt-level = 0
 [profile.dev.package.solidcore-cadir]
 opt-level = 0
+[profile.dev.package.solidcore-nurbs]
+opt-level = 0
+[profile.dev.package.solidcore-ssi]
+opt-level = 0
+[profile.dev.package.solidcore-step-export]
+opt-level = 0
+[profile.dev.package.cad-geom]
+opt-level = 0
 
 [profile.dev]
 opt-level = 1
@@ -477,6 +485,14 @@ opt-level = 2
 [profile.test.package.solidcore-record]
 opt-level = 2
 [profile.test.package.solidcore-cadir]
+opt-level = 2
+[profile.test.package.solidcore-nurbs]
+opt-level = 2
+[profile.test.package.solidcore-ssi]
+opt-level = 2
+[profile.test.package.solidcore-step-export]
+opt-level = 2
+[profile.test.package.cad-geom]
 opt-level = 2
 
 # Tests and lints (`cargo xtask ci`, GitHub CI): quick to build, quick enough to run. Light
@@ -552,6 +568,14 @@ opt-level = 2
 opt-level = 2
 [profile.ci.package.solidcore-cadir]
 opt-level = 2
+[profile.ci.package.solidcore-nurbs]
+opt-level = 2
+[profile.ci.package.solidcore-ssi]
+opt-level = 2
+[profile.ci.package.solidcore-step-export]
+opt-level = 2
+[profile.ci.package.cad-geom]
+opt-level = 2
 
 # Kernel benchmarks and long runs (a STEP import with healing): the dev build with the solidcore
 # crates at opt-level 2, as dev built them before. `cargo build --profile kernel-bench -p
@@ -598,6 +622,14 @@ opt-level = 2
 [profile.kernel-bench.package.solidcore-record]
 opt-level = 2
 [profile.kernel-bench.package.solidcore-cadir]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-nurbs]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-ssi]
+opt-level = 2
+[profile.kernel-bench.package.solidcore-step-export]
+opt-level = 2
+[profile.kernel-bench.package.cad-geom]
 opt-level = 2
 
 [profile.release]
