@@ -989,8 +989,8 @@ pub(crate) fn fit_tolerance_readonly(k: &Kernel, b: &Brep, e: EdgeId) -> Result<
                     hit.into_option()
                 } else {
                     k.work_counters.add_fit_gap_calc();
-                    let computed = ignored(eu1::calc_max_edge_face_gap_readonly(k, b, eu))?
-                        .map(|g| g.gap_3d);
+                    let computed =
+                        ignored(eu1::calc_max_edge_face_gap_readonly(k, b, eu))?.map(|g| g.gap_3d);
                     k.caches
                         .fit_gap_memo
                         .lock()
@@ -1107,12 +1107,13 @@ pub(crate) fn prewarm_missing_uv_trim_curve(k: &Kernel, b: &Brep, eu: EdgeuseId)
     };
     let uv_ivl = first_uv.natural_interval();
     if are_same(uv_ivl.min(), edge_domain.min()) && are_same(uv_ivl.max(), edge_domain.max()) {
-        let new_curve = out.uv_curves.pop().ok_or_else(|| null("prewarm: no UV curve"))?;
-        let new_curve =
-            straighten_pole_ends(k, &surface, &curve, &edge_domain, new_curve, accept)?;
+        let new_curve = out
+            .uv_curves
+            .pop()
+            .ok_or_else(|| null("prewarm: no UV curve"))?;
+        let new_curve = straighten_pole_ends(k, &surface, &curve, &edge_domain, new_curve, accept)?;
         let max_dist_to_surf = crate::geom::vector3d::sqrt(
-            out.max_dist_to_surf * out.max_dist_to_surf
-                + out.max_approx_dev * out.max_approx_dev,
+            out.max_dist_to_surf * out.max_dist_to_surf + out.max_approx_dev * out.max_approx_dev,
         );
         let created = CreatedUvTrimCurve {
             curve: new_curve,

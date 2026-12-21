@@ -2551,12 +2551,7 @@ fn parallel_face_pcurves_matches_serial_on_shared_grid() {
     let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
     for j in 0..G {
         for i in 0..G {
-            let uses = vec![
-                (h_edges[j][i], true),
-                (v_edges[j][i + 1], true),
-                (h_edges[j + 1][i], false),
-                (v_edges[j][i], false),
-            ];
+            let uses = vec![(h_edges[j][i], true), (v_edges[j][i + 1], true), (h_edges[j + 1][i], false), (v_edges[j][i], false)];
             asm.add_face((j * G + i) as u64, plane.clone(), vec![Bound::Edges(uses)], Some(0), true).unwrap();
         }
     }
@@ -2592,13 +2587,8 @@ fn parallel_face_pcurves_and_cover_ends_match_serial_with_raised_tolerances() {
     let mut h_edges = [[0u32; G]; G + 1];
     for j in 0..=G {
         for i in 0..G {
-            let line = BCurve::Line {
-                start: [i as f64, j as f64, 0.0],
-                end: [(i + 1) as f64, j as f64, 0.0],
-            };
-            let (e, along) = asm
-                .add_edge((j * 100 + i) as u64, line, [0.0, 1.0], [verts[i][j], verts[i + 1][j]])
-                .unwrap();
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [(i + 1) as f64, j as f64, 0.0] };
+            let (e, along) = asm.add_edge((j * 100 + i) as u64, line, [0.0, 1.0], [verts[i][j], verts[i + 1][j]]).unwrap();
             assert!(along);
             h_edges[j][i] = e;
         }
@@ -2606,18 +2596,8 @@ fn parallel_face_pcurves_and_cover_ends_match_serial_with_raised_tolerances() {
     let mut v_edges = [[0u32; G + 1]; G];
     for i in 0..=G {
         for j in 0..G {
-            let line = BCurve::Line {
-                start: [i as f64, j as f64, 0.0],
-                end: [i as f64, (j + 1) as f64, 0.0],
-            };
-            let (e, along) = asm
-                .add_edge(
-                    (1000 + i * 100 + j) as u64,
-                    line,
-                    [0.0, 1.0],
-                    [verts[i][j], verts[i][j + 1]],
-                )
-                .unwrap();
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [i as f64, (j + 1) as f64, 0.0] };
+            let (e, along) = asm.add_edge((1000 + i * 100 + j) as u64, line, [0.0, 1.0], [verts[i][j], verts[i][j + 1]]).unwrap();
             assert!(along);
             v_edges[j][i] = e;
         }
@@ -2625,31 +2605,16 @@ fn parallel_face_pcurves_and_cover_ends_match_serial_with_raised_tolerances() {
     for j in 0..G {
         for i in 0..G {
             let dz = 2e-5 * ((i + j) % 3) as f64;
-            let plane = BSurface::Plane {
-                origin: [0.0, 0.0, dz],
-                u_axis: [1.0, 0.0, 0.0],
-                v_axis: [0.0, 1.0, 0.0],
-            };
-            let uses = vec![
-                (h_edges[j][i], true),
-                (v_edges[j][i + 1], true),
-                (h_edges[j + 1][i], false),
-                (v_edges[j][i], false),
-            ];
-            asm.add_face((j * G + i) as u64, plane, vec![Bound::Edges(uses)], Some(0), true)
-                .unwrap();
+            let plane = BSurface::Plane { origin: [0.0, 0.0, dz], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+            let uses = vec![(h_edges[j][i], true), (v_edges[j][i + 1], true), (h_edges[j + 1][i], false), (v_edges[j][i], false)];
+            asm.add_face((j * G + i) as u64, plane, vec![Bound::Edges(uses)], Some(0), true).unwrap();
         }
     }
     let mut serial = asm.clone();
-    let serial_out: Vec<_> = (0..serial.faces.len())
-        .map(|fi| serial.face_pcurves_with_patch_retry(fi))
-        .collect();
+    let serial_out: Vec<_> = (0..serial.faces.len()).map(|fi| serial.face_pcurves_with_patch_retry(fi)).collect();
     let par_out = asm.run_face_pcurves_parallel();
     assert_eq!(par_out, serial_out);
-    assert!(
-        !asm.raised_edges.is_empty(),
-        "test must exercise tolerance growth on shared edges"
-    );
+    assert!(!asm.raised_edges.is_empty(), "test must exercise tolerance growth on shared edges");
     assert_eq!(asm.raised_edges, serial.raised_edges);
     assert_eq!(asm.loops_left_touching, serial.loops_left_touching);
     assert_eq!(asm.patches_extended, serial.patches_extended);
@@ -2712,12 +2677,7 @@ fn parallel_face_pcurves_plane_pctol_only_and_multiwave_match_serial() {
         for i in 0..G {
             let dz = if j < 3 { 3e-5 * ((i + j) % 3) as f64 } else { 6e-4 * ((i + j) % 2) as f64 };
             let plane = BSurface::Plane { origin: [0.0, 0.0, dz], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
-            let uses = vec![
-                (h_edges[j][i], true),
-                (v_edges[j][i + 1], true),
-                (h_edges[j + 1][i], false),
-                (v_edges[j][i], false),
-            ];
+            let uses = vec![(h_edges[j][i], true), (v_edges[j][i + 1], true), (h_edges[j + 1][i], false), (v_edges[j][i], false)];
             asm.add_face((j * G + i) as u64, plane, vec![Bound::Edges(uses)], Some(0), true).unwrap();
         }
     }

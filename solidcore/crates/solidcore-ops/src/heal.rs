@@ -573,7 +573,13 @@ pub fn prepare_tolerance_heal(
         .map(|f| copy_index.get(f).copied())
         .collect::<Option<Vec<usize>>>()
         .ok_or(Error::Exception)?;
-    Ok((Some(PreparedHeal { record, face_source }), report))
+    Ok((
+        Some(PreparedHeal {
+            record,
+            face_source,
+        }),
+        report,
+    ))
 }
 
 /// What [`repair_bad_gaps`] found and did.
@@ -1271,7 +1277,13 @@ pub fn prepare_curve_cusp_heal(
         .map(|f| copy_index.get(f).copied())
         .collect::<Option<Vec<usize>>>()
         .ok_or(Error::Exception)?;
-    Ok((Some(PreparedHeal { record, face_source }), report))
+    Ok((
+        Some(PreparedHeal {
+            record,
+            face_source,
+        }),
+        report,
+    ))
 }
 
 /// What [`heal_periodic_seams`] found and did.
@@ -1701,7 +1713,13 @@ pub fn prepare_periodic_seam_heal(
         .map(|&f| source_index(f))
         .collect::<Option<Vec<usize>>>()
         .ok_or(Error::Exception)?;
-    Ok((Some(PreparedHeal { record, face_source }), report))
+    Ok((
+        Some(PreparedHeal {
+            record,
+            face_source,
+        }),
+        report,
+    ))
 }
 
 #[cfg(test)]

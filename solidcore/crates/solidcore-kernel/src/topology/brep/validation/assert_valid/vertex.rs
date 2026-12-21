@@ -101,17 +101,8 @@ fn certify_vertex1_readonly(k: &Kernel, b: &Brep, v: VertexId) -> Result<bool> {
         let Some(f) = face else {
             return Ok(false);
         };
-        if super::brep::try_certify_vertex_face_gap(
-            k,
-            b,
-            f,
-            v,
-            vu,
-            None,
-            tolerance,
-            &mut net_gaps,
-        )?
-        .is_none()
+        if super::brep::try_certify_vertex_face_gap(k, b, f, v, vu, None, tolerance, &mut net_gaps)?
+            .is_none()
         {
             return Ok(false);
         }

@@ -710,11 +710,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
             const MIN_FACES_PAR: usize = 64;
             let avail = std::thread::available_parallelism().map_or(1, usize::from);
-            let env_cap = std::env::var("RAYON_NUM_THREADS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&k| k > 0)
-                .unwrap_or(4);
+            let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
             let workers = avail.min(env_cap).min(4);
             if plans.len() >= MIN_FACES_PAR && workers > 1 {
                 let n = plans.len();
@@ -745,10 +741,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(workers.saturating_sub(1));
                     for _ in 1..workers {
-                        if let Ok(h) = std::thread::Builder::new()
-                            .name("step-flux".to_owned())
-                            .spawn_scoped(scope, run_worker)
-                        {
+                        if let Ok(h) = std::thread::Builder::new().name("step-flux".to_owned()).spawn_scoped(scope, run_worker) {
                             handles.push(h);
                         }
                     }
@@ -767,11 +760,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
                         }
                     }
                 });
-                if failed.load(Ordering::Relaxed) {
-                    None
-                } else {
-                    slots.into_iter().collect()
-                }
+                if failed.load(Ordering::Relaxed) { None } else { slots.into_iter().collect() }
             } else {
                 plans.iter().map(eval_plan).collect()
             }

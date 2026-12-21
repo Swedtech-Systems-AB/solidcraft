@@ -3584,16 +3584,9 @@ pub fn curve_face_gap_bound_capped(
     let Some(surface) = rec.surface.as_ref() else {
         return Ok(None);
     };
-    let memo_key = curve_face_gap_base_digest(
-        k,
-        surface,
-        &rec.uv_domain,
-        curve,
-        range,
-        floor,
-        0x4346_4701,
-    )
-    .map(|d| d.finish());
+    let memo_key =
+        curve_face_gap_base_digest(k, surface, &rec.uv_domain, curve, range, floor, 0x4346_4701)
+            .map(|d| d.finish());
     if let Some(key) = memo_key {
         let hit = k
             .caches
@@ -3607,10 +3600,20 @@ pub fn curve_face_gap_bound_capped(
         }
     }
     let surface = surface.clone_for_evaluation()?;
-    let ans = curve_face_gap_bound_capped_uncached(k, &surface, &rec.uv_domain, curve, range, floor, cap)?;
+    let ans = curve_face_gap_bound_capped_uncached(
+        k,
+        &surface,
+        &rec.uv_domain,
+        curve,
+        range,
+        floor,
+        cap,
+    )?;
     if let Some(key) = memo_key {
         let entry = match (cap, ans) {
-            (Some(c), Some(g)) if c.is_finite() && g <= c => CachedCappedGap::Capped { cap: c, bound: g },
+            (Some(c), Some(g)) if c.is_finite() && g <= c => {
+                CachedCappedGap::Capped { cap: c, bound: g }
+            }
             (_, v) => CachedCappedGap::Exact(v),
         };
         k.caches
@@ -3631,8 +3634,7 @@ fn curve_face_gap_bound_capped_uncached(
     floor: f64,
     cap: Option<f64>,
 ) -> Result<Option<f64>> {
-    let Some((params, uvs)) = correspondence_samples(k, surface, uv_domain, curve, range)?
-    else {
+    let Some((params, uvs)) = correspondence_samples(k, surface, uv_domain, curve, range)? else {
         return Ok(None);
     };
     let bound_over =
@@ -16493,16 +16495,9 @@ mod tests {
             curve_face_gap_bound_capped(&k_cached, &b, top, &line, [0.0, 1.0], 1e-7, None).unwrap();
         let got_exact_2 =
             curve_face_gap_bound_capped(&k_cached, &b, top, &line, [0.0, 1.0], 1e-7, None).unwrap();
-        let got_capped_hi = curve_face_gap_bound_capped(
-            &k_cached,
-            &b,
-            top,
-            &line,
-            [0.0, 1.0],
-            1e-7,
-            Some(1e-3),
-        )
-        .unwrap();
+        let got_capped_hi =
+            curve_face_gap_bound_capped(&k_cached, &b, top, &line, [0.0, 1.0], 1e-7, Some(1e-3))
+                .unwrap();
         let mut k_shared = Kernel::default();
         k_shared.share_memos(&k_cached.shared_memos());
         let got_shared =

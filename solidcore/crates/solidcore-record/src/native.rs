@@ -154,11 +154,7 @@ fn check_metadata(saved: &Saved) -> Result<()> {
     check_metadata_parts(&saved.solid, &saved.metadata, &saved.runtime)
 }
 
-fn check_metadata_parts(
-    solid: &Brep,
-    saved: &envelope::Metadata,
-    runtime: &Runtime,
-) -> Result<()> {
+fn check_metadata_parts(solid: &Brep, saved: &envelope::Metadata, runtime: &Runtime) -> Result<()> {
     let (faces, edges) = (solid.faces.len(), solid.edges.len());
     let size = runtime.size;
     let coarse_missing = runtime.coarse_missing;

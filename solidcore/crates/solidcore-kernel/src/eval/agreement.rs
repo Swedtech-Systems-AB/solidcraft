@@ -534,13 +534,12 @@ fn check_face(
                 let area = signed_area(&ring);
                 let extent = (0..2)
                     .map(|d| {
-                        let (lo, hi) = ring.iter().fold(
-                            (f64::INFINITY, f64::NEG_INFINITY),
-                            |(a, b), q| {
-                                let x = q.get(d).copied().unwrap_or(f64::NAN);
-                                (a.min(x), b.max(x))
-                            },
-                        );
+                        let (lo, hi) =
+                            ring.iter()
+                                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), q| {
+                                    let x = q.get(d).copied().unwrap_or(f64::NAN);
+                                    (a.min(x), b.max(x))
+                                });
                         hi - lo
                     })
                     .fold(0.0, f64::max);

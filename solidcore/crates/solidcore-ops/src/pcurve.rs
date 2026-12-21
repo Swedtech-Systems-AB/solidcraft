@@ -151,7 +151,11 @@ pub fn complete_periodic_seams_noted(
             if any_needed.load(std::sync::atomic::Ordering::Relaxed) {
                 return true;
             }
-            let forward = face_forward.get(face_idx).copied().flatten().unwrap_or(true);
+            let forward = face_forward
+                .get(face_idx)
+                .copied()
+                .flatten()
+                .unwrap_or(true);
             let Some(sheet) = single_face_sheet(record, face_idx, forward) else {
                 any_needed.store(true, std::sync::atomic::Ordering::Relaxed);
                 return true;

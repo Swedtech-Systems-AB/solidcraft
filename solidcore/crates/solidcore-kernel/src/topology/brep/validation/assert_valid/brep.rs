@@ -545,8 +545,7 @@ fn validate_and_update_body(
             let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
                 continue;
             };
-            let face_surface_digest =
-                memo.and_then(|_| crate::geom::check_memo::surface_id(b, f));
+            let face_surface_digest = memo.and_then(|_| crate::geom::check_memo::surface_id(b, f));
             let surface_net_bound = net_gaps.as_ref().and_then(|_| {
                 b.face(f)
                     .ok()
@@ -666,7 +665,9 @@ fn validate_and_update_body(
             // ([`validate_and_update_remembering`] or [`edge_tolerances`])
             let digest = match (memo, face_surface_digest) {
                 (Some(salt), Some(s_id)) => {
-                    crate::geom::check_memo::update_pair_digest_with_surface(b, s_id, eu, mate, salt)
+                    crate::geom::check_memo::update_pair_digest_with_surface(
+                        b, s_id, eu, mate, salt,
+                    )
                 }
                 _ => None,
             };

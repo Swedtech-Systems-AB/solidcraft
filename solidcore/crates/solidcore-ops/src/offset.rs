@@ -1399,7 +1399,11 @@ fn replace_closed_noting(
     made: Brep,
     expect: Expect,
 ) -> solidcore::Result<Result<()>> {
-    let open = if is_manifold_solid(&made)? { None } else { Some(not_closed(&made)?) };
+    let open = if is_manifold_solid(&made)? {
+        None
+    } else {
+        Some(not_closed(&made)?)
+    };
     let r = replace_closed(k, b, made, expect)?;
     if let (Err(_), Some(open)) = (&r, open) {
         crate::session::note_failure_detail(format!(
@@ -1431,16 +1435,27 @@ fn not_closed(made: &Brep) -> solidcore::Result<String> {
             };
         }
     }
-    let at = |p: Option<Vec3>| p.map_or_else(String::new, |p| format!(" (one at {:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
+    let at = |p: Option<Vec3>| {
+        p.map_or_else(String::new, |p| {
+            format!(" (one at {:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
+        })
+    };
     let mut why = Vec::new();
     if open.0 > 0 {
         why.push(format!("{} open edge(s){}", open.0, at(open.1)));
     }
     if many.0 > 0 {
-        why.push(format!("{} edge(s) on more than two faces{}", many.0, at(many.1)));
+        why.push(format!(
+            "{} edge(s) on more than two faces{}",
+            many.0,
+            at(many.1)
+        ));
     }
     if why.is_empty() {
-        why.push(format!("its {} faces enclose no region", made.face_list().len()));
+        why.push(format!(
+            "its {} faces enclose no region",
+            made.face_list().len()
+        ));
     }
     Ok(why.join(", "))
 }

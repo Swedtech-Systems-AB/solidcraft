@@ -435,11 +435,7 @@ fn face_seam_problem_dirs(
     Ok(sp_opt(prob_u, prob_v))
 }
 
-fn face_vertexuses_missing_seam(
-    k: &Kernel,
-    b: &mut Brep,
-    f: FaceId,
-) -> Result<(bool, bool)> {
+fn face_vertexuses_missing_seam(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<(bool, bool)> {
     let vus = face_vertexuses(b, f)?;
     if vus.is_empty() {
         return Ok((false, false));
@@ -2592,13 +2588,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            face_seam_problem_dirs(
-                &k,
-                &mut torus,
-                tf,
-                &mut CurveOnClassifyCache::default(),
-            )
-            .unwrap(),
+            face_seam_problem_dirs(&k, &mut torus, tf, &mut CurveOnClassifyCache::default(),)
+                .unwrap(),
             Some(SurfParamType::Both)
         );
 

@@ -2397,8 +2397,14 @@ mod tests {
         let all_edges = b.edge_list().to_vec();
 
         let mut b_warm = b.clone_standing_for_self().unwrap();
-        let warm = check_brep_local(&mut k_warm, &mut b_warm, CheckLevel::Level2, &all_faces, &all_edges)
-            .unwrap();
+        let warm = check_brep_local(
+            &mut k_warm,
+            &mut b_warm,
+            CheckLevel::Level2,
+            &all_faces,
+            &all_edges,
+        )
+        .unwrap();
 
         let mut k_fresh = Kernel {
             memoize_curve_caches: false,
@@ -2466,18 +2472,26 @@ mod tests {
 
         let mut k_par = Kernel::default();
         let mut b_par = b.clone_standing_for_self().unwrap();
-        let par =
-            check_brep_scoped(&mut k_par, &mut b_par, CheckLevel::Level2, ValidityScope::Body)
-                .unwrap();
+        let par = check_brep_scoped(
+            &mut k_par,
+            &mut b_par,
+            CheckLevel::Level2,
+            ValidityScope::Body,
+        )
+        .unwrap();
 
         let mut k_ser = Kernel {
             memoize_curve_caches: false,
             ..Default::default()
         };
         let mut b_ser = b.clone_standing_for_self().unwrap();
-        let ser =
-            check_brep_scoped(&mut k_ser, &mut b_ser, CheckLevel::Level2, ValidityScope::Body)
-                .unwrap();
+        let ser = check_brep_scoped(
+            &mut k_ser,
+            &mut b_ser,
+            CheckLevel::Level2,
+            ValidityScope::Body,
+        )
+        .unwrap();
 
         assert_eq!(par.pointers.is_passed(), ser.pointers.is_passed());
         assert_eq!(par.assert_valid, ser.assert_valid);

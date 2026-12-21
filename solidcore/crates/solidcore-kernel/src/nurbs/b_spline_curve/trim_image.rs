@@ -767,8 +767,22 @@ fn patch_clears(
         nv_heap.resize(q_len * q_len, Ivl::from(0.0));
         &mut nv_heap
     };
-    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(&net.u, ku, net.p, Ivl::from(u0), net.p, nu_buf);
-    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(&net.v, kv, net.q, Ivl::from(v0), net.q, nv_buf);
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+        &net.u,
+        ku,
+        net.p,
+        Ivl::from(u0),
+        net.p,
+        nu_buf,
+    );
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+        &net.v,
+        kv,
+        net.q,
+        Ivl::from(v0),
+        net.q,
+        nv_buf,
+    );
     // the homogeneous Taylor coefficients H[a][b] / (a! b!) at (u0, v0)
     let mut taylor = vec![vec![[Ivl::from(0.0); 4]; net.q + 1]; net.p + 1];
     let mut fa = 1.0_f64;

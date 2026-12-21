@@ -145,9 +145,7 @@ fn two_product(x: f64, y: f64) -> (f64, f64) {
 fn product(a: f64, b: f64) -> f64 {
     // Pure FP fast path avoids XMM->GPR `to_bits()` stalls for normal non-subnormal products
     // and exact zeros (NaN fails `>=` and `==` and falls through to `a * b`).
-    if (a.abs() >= PRODUCT_NORMAL_FLOOR && b.abs() >= PRODUCT_NORMAL_FLOOR)
-        || a == 0.0
-        || b == 0.0
+    if (a.abs() >= PRODUCT_NORMAL_FLOOR && b.abs() >= PRODUCT_NORMAL_FLOOR) || a == 0.0 || b == 0.0
     {
         return a * b;
     }

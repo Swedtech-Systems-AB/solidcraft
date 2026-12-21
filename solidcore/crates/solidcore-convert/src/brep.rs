@@ -700,9 +700,9 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
             // A blend or sweep face is built on its net, its NURBS form; a blend's definition is
             // given back once the body is built ([`adopt`]).
             match (&f.surface, &f.nurbs) {
-                (r::Surface::Blend { .. } | r::Surface::Sweep { .. }, Some(net)) => {
-                    Ok(face_surface(wk, &crate::surface(net)?, None, f.domain, &[])?)
-                }
+                (r::Surface::Blend { .. } | r::Surface::Sweep { .. }, Some(net)) => Ok(
+                    face_surface(wk, &crate::surface(net)?, None, f.domain, &[])?,
+                ),
                 _ => Ok(face_surface(
                     wk,
                     &crate::surface(&f.surface)?,

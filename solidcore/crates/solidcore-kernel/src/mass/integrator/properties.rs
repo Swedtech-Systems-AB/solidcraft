@@ -3092,7 +3092,9 @@ fn face_summands(
     estimated: f64,
 ) -> Result<Vec<Summand>> {
     let (separating, uses) = face_uses(b, f, mass, behavior)?;
-    let memo_key = face_mass_key(k, b, f, separating, &uses, mass, accuracy, origin, estimated);
+    let memo_key = face_mass_key(
+        k, b, f, separating, &uses, mass, accuracy, origin, estimated,
+    );
     if let Some(key) = memo_key {
         let guard = k
             .caches
@@ -6317,7 +6319,10 @@ mod tests {
             let cached_tol =
                 brep_mass_properties_estimated(&k1, &mut b_tol, 1e-8, &request, &attrs).unwrap();
             let entries_after = k1.caches.face_mass_memo.lock().unwrap().entries.len();
-            assert_eq!(entries_after, entries_before, "tolerance-only heal must hit FaceMassMemo");
+            assert_eq!(
+                entries_after, entries_before,
+                "tolerance-only heal must hit FaceMassMemo"
+            );
             let mut b_tol_fresh = b_tol.clone_standing_for_self().unwrap();
             let k3 = Kernel::default();
             let fresh_tol =

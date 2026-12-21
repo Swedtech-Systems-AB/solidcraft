@@ -760,21 +760,19 @@ pub fn init_vertex_face_gap(b: &mut Brep, vu: VertexuseId) -> Result<()> {
 ///
 /// [`SolidError::NotFound`] for a dangling id; those of the trims' ends and of
 /// `Surface::is_singularity`.
-pub(crate) fn uv_on_singular_side(
-    k: &Kernel,
-    b: &Brep,
-    vu: VertexuseId,
-) -> Result<Option<Point2>> {
+pub(crate) fn uv_on_singular_side(k: &Kernel, b: &Brep, vu: VertexuseId) -> Result<Option<Point2>> {
     let Some(eu) = edgeuse(b, vu)? else {
         return Ok(None);
     };
     let Some(prev) = b.edgeuse(eu)?.cw else {
         return Ok(None);
     };
-    let Some(this_ext) = crate::topology::trimming_tools::edge_uv_extremes_from_trim(k, b, eu)? else {
+    let Some(this_ext) = crate::topology::trimming_tools::edge_uv_extremes_from_trim(k, b, eu)?
+    else {
         return Ok(None);
     };
-    let Some(prev_ext) = crate::topology::trimming_tools::edge_uv_extremes_from_trim(k, b, prev)? else {
+    let Some(prev_ext) = crate::topology::trimming_tools::edge_uv_extremes_from_trim(k, b, prev)?
+    else {
         return Ok(None);
     };
     let Some(f) = eu1::face(b, eu)? else {

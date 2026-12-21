@@ -112,11 +112,7 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
     #[cfg(not(target_arch = "wasm32"))]
     let workers = {
         let avail = std::thread::available_parallelism().map_or(1, usize::from);
-        let env_cap = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&k| k > 0)
-            .unwrap_or(4);
+        let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
         avail.min(env_cap).min(4)
     };
     #[cfg(target_arch = "wasm32")]
@@ -124,11 +120,7 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
     cover_use_ends_with_workers(brep, stated, workers);
 }
 
-fn cover_use_ends_with_workers(
-    brep: &mut Brep,
-    stated: f64,
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] workers: usize,
-) {
+fn cover_use_ends_with_workers(brep: &mut Brep, stated: f64, #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] workers: usize) {
     let curves: Vec<Option<CurveEval>> = brep.edges.iter().map(|e| CurveEval::new(e.parameters()).ok()).collect();
     let n_verts = brep.vertices.len();
     let mut need = vec![0.0f64; n_verts];
@@ -2943,10 +2935,7 @@ impl<'t> Assembly<'t> {
     /// Runs [`Self::face_pcurves`] for face `fi`, retrying on its polynomial continuation
     /// ([`Self::patch_to_edges`]) when refused while its edges run past its patch.
     #[allow(clippy::type_complexity)]
-    fn face_pcurves_with_patch_retry(
-        &mut self,
-        fi: usize,
-    ) -> R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)> {
+    fn face_pcurves_with_patch_retry(&mut self, fi: usize) -> R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)> {
         let mut read = self.face_pcurves(fi);
         // A spline face refused while its edges run past its patch is read on the patch
         // continued to them; where that is refused too, it stays as it was.
@@ -3109,10 +3098,7 @@ impl<'t> Assembly<'t> {
             let before_raised = self.raised_edges.contains(&ge);
             seen_edges.push((ge, before.tolerance, before.pcurve_tolerance, before.interval, before_raised));
             let raised = mini.raised_edges.contains(&(u32::try_from(le).ok()?));
-            if after.tolerance != before.tolerance
-                || after.pcurve_tolerance != before.pcurve_tolerance
-                || raised != before_raised
-            {
+            if after.tolerance != before.tolerance || after.pcurve_tolerance != before.pcurve_tolerance || raised != before_raised {
                 edge_updates.push((ge, after.tolerance, after.pcurve_tolerance, raised));
             }
         }
@@ -3179,11 +3165,7 @@ impl<'t> Assembly<'t> {
                 return false;
             }
             if ed.pcurve_tolerance != pc_tol {
-                if !spec.plane_exact_ok
-                    || !ed.pcurve_tolerance.is_finite()
-                    || ed.pcurve_tolerance < pc_tol
-                    || ed.pcurve_tolerance > MAX_TOLERANCE
-                {
+                if !spec.plane_exact_ok || !ed.pcurve_tolerance.is_finite() || ed.pcurve_tolerance < pc_tol || ed.pcurve_tolerance > MAX_TOLERANCE {
                     return false;
                 }
                 pc_tol_only_changed = true;
@@ -3235,11 +3217,7 @@ impl<'t> Assembly<'t> {
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(par_workers.saturating_sub(1));
             for _ in 1..par_workers {
-                let h = std::thread::Builder::new()
-                    .name("step-pcurves".to_owned())
-                    .stack_size(16 << 20)
-                    .spawn_scoped(scope, run_worker)
-                    .ok();
+                let h = std::thread::Builder::new().name("step-pcurves".to_owned()).stack_size(16 << 20).spawn_scoped(scope, run_worker).ok();
                 if let Some(h) = h {
                     handles.push(h);
                 }
@@ -3268,11 +3246,7 @@ impl<'t> Assembly<'t> {
 
         let n = self.faces.len();
         let avail = std::thread::available_parallelism().map_or(1, usize::from);
-        let env_cap = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&k| k > 0)
-            .unwrap_or(4);
+        let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
         let workers = avail.min(env_cap).min(4);
         if n < MIN_FACES_FOR_PAR || workers <= 1 {
             return (0..n).map(|fi| self.face_pcurves_with_patch_retry(fi)).collect();
@@ -3415,18 +3389,12 @@ impl<'t> Assembly<'t> {
                         Some((e, ed.tolerance, ed.pcurve_tolerance, ed.interval, self.raised_edges.contains(&e)))
                     })
                     .collect();
-                let before_verts: Vec<(u32, f64)> = used_verts
-                    .iter()
-                    .filter_map(|&v| Some((v, self.vertices.get(v as usize)?.tolerance)))
-                    .collect();
+                let before_verts: Vec<(u32, f64)> = used_verts.iter().filter_map(|&v| Some((v, self.vertices.get(v as usize)?.tolerance))).collect();
                 let res = self.face_pcurves_with_patch_retry(fi);
                 let mut changed_edges = Vec::new();
                 for (e, tol, pc_tol, ivl, raised) in before_edges {
                     if let Some(ed) = self.edges.get(e as usize)
-                        && (ed.tolerance != tol
-                            || ed.pcurve_tolerance != pc_tol
-                            || ed.interval != ivl
-                            || self.raised_edges.contains(&e) != raised)
+                        && (ed.tolerance != tol || ed.pcurve_tolerance != pc_tol || ed.interval != ivl || self.raised_edges.contains(&e) != raised)
                     {
                         changed_edges.push(e);
                     }
@@ -3456,11 +3424,7 @@ impl<'t> Assembly<'t> {
 
     /// Commits a conflict-free speculative face result to `self` in ascending face order.
     #[cfg(not(target_arch = "wasm32"))]
-    fn commit_spec_face_pcurves(
-        &mut self,
-        fi: usize,
-        spec: SpeculativeFacePcurves,
-    ) -> R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)> {
+    fn commit_spec_face_pcurves(&mut self, fi: usize, spec: SpeculativeFacePcurves) -> R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)> {
         if let Some(slot) = self.faces.get_mut(fi) {
             *slot = spec.updated_face;
         }

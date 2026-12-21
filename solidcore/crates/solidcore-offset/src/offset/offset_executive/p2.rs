@@ -5894,7 +5894,9 @@ impl SheetRim {
                 continue;
             }
             if let Some((a, z)) = edge_ends(sheet, e)? {
-                let reach = sheet.tolerance().max(crate::topology::edge::tolerance(sheet, e)?);
+                let reach = sheet
+                    .tolerance()
+                    .max(crate::topology::edge::tolerance(sheet, e)?);
                 edges.push((a, z, reach));
             }
         }

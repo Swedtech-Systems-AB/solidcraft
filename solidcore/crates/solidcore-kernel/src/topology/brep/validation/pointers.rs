@@ -570,10 +570,7 @@ pub(crate) fn validate_pointers_traced(
             None => (Ok(()), false),
         };
         let (checked, mutated) = checked;
-        if checked.is_err()
-            || mutated
-            || r.array.as_ref().map_or(0, |a| a.len()) > reports_before
-        {
+        if checked.is_err() || mutated || r.array.as_ref().map_or(0, |a| a.len()) > reports_before {
             crate::geom::check_memo::mark_pointer_face_dirty(k, f);
         }
         if let Err(e) = checked {

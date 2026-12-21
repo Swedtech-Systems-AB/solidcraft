@@ -722,10 +722,7 @@ fn basis_polys(knots: &[f64], k: usize, p: usize, m: f64) -> Vec<Poly> {
         .map(|i| {
             (0..=p)
                 .map(|d| {
-                    buf.get(d * p_len + i)
-                        .copied()
-                        .unwrap_or_else(zero)
-                        * inverse_factorial(d)
+                    buf.get(d * p_len + i).copied().unwrap_or_else(zero) * inverse_factorial(d)
                 })
                 .collect()
         })

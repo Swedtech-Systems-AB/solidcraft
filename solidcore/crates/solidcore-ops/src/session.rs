@@ -1127,7 +1127,9 @@ fn run_with<T: Answer>(
     // call that failed with the kernel's error leaves them (solidcraft#29646)
     // or the call's own statement of the step that failed (`note_failure_detail`)
     if kernel_code.is_none() {
-        let own = OWN_DETAIL.with(std::cell::RefCell::take).filter(|_| failed.is_some());
+        let own = OWN_DETAIL
+            .with(std::cell::RefCell::take)
+            .filter(|_| failed.is_some());
         if let Some(words) = own.or_else(|| kept_words(failed.as_ref(), noted, words)) {
             DETAIL.with(|d| d.replace(Some(words)));
         }

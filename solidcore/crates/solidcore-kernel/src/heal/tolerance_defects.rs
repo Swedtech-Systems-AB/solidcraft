@@ -2130,7 +2130,12 @@ pub fn collapse_coincident_two_edge_faces(
         }
         cands.push((f, keep, gone, reversed, tol));
     }
-    let eval_pair = |b_ref: &Brep, keep: EdgeId, gone: EdgeId, reversed: bool, tol: f64| -> std::result::Result<f64, ()> {
+    let eval_pair = |b_ref: &Brep,
+                     keep: EdgeId,
+                     gone: EdgeId,
+                     reversed: bool,
+                     tol: f64|
+     -> std::result::Result<f64, ()> {
         let Ok(ik) = edge::interval(b_ref, keep) else {
             return Err(());
         };
@@ -3482,9 +3487,14 @@ fn prepare_clean_ellipse_edge(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Ellipse
     let mut certified_moved: Option<f64> = None;
     for new_range in [[range.min(), range.max()], [range.max(), range.min()]] {
         let reject = certified_moved.map_or(tol, |prev| prev.min(tol));
-        if let Ok(d) =
-            bounds::curves_within(&old_c, [ivl.min(), ivl.max()], &new_c, new_range, 0.0, reject)
-        {
+        if let Ok(d) = bounds::curves_within(
+            &old_c,
+            [ivl.min(), ivl.max()],
+            &new_c,
+            new_range,
+            0.0,
+            reject,
+        ) {
             if d.is_finite() {
                 certified_moved = Some(certified_moved.map_or(d, |prev| prev.min(d)));
             }
@@ -3752,21 +3762,14 @@ struct EarlyTrimBound {
     net2: Ivl,
 }
 
-type DirectTrimResult = (
-    Curve,
-    f64,
-    Option<(BSplineCurve, BSplineCurve, Ivl, Ivl)>,
-);
+type DirectTrimResult = (Curve, f64, Option<(BSplineCurve, BSplineCurve, Ivl, Ivl)>);
 
 /// Cleans 2D UV trim B-splines failing `SmBSplineCurve::Test #15` (measured on their face's
 /// surface) or `#3 / #4` (coincident end control points) without growing any edge or vertex
 /// tolerance.
 enum TrimCleanupPrep {
     Clean,
-    Planar {
-        curve: Box<Curve>,
-        gap: f64,
-    },
+    Planar { curve: Box<Curve>, gap: f64 },
     Direct(Box<DirectTrimResult>),
     Refused(Option<Refusal>),
 }
@@ -3818,14 +3821,8 @@ fn trim_uv_diff_within(
             continue;
         };
         if ta < tb {
-            let d = bounds::curves_within(
-                &orig_c,
-                [ta, tb],
-                &rep_c,
-                [ta, tb],
-                accept_uv,
-                reject_uv,
-            )?;
+            let d =
+                bounds::curves_within(&orig_c, [ta, tb], &rep_c, [ta, tb], accept_uv, reject_uv)?;
             max_diff = max_diff.max(d);
             if max_diff > reject_uv {
                 break;
@@ -3849,9 +3846,8 @@ fn prepare_direct_trim_cleanup(
     let (orig_t0, orig_t1) = (orig_ivl.min(), orig_ivl.max());
     let metric = orig_trim.trim_metric_matrix(k, Some(surface))?;
     if let Some((lu, lv, net_eps)) = surface_uv_lipschitz(k, surface, face_domain, &[orig_trim])? {
-        let budget_3d = (Ivl::from(GAP_SHARE) * Ivl::from(edge_tol)
-            - Ivl::from(2.0) * Ivl::from(net_eps))
-        .lo;
+        let budget_3d =
+            (Ivl::from(GAP_SHARE) * Ivl::from(edge_tol) - Ivl::from(2.0) * Ivl::from(net_eps)).lo;
         if positive(budget_3d) {
             let max_l = lu.max(lv).max(1e-12);
             let uv_budget = budget_3d / (2.0 * max_l);
@@ -3926,12 +3922,9 @@ fn prepare_direct_trim_cleanup(
                     .is_ok()
                     && reparamed.natural_interval() == orig_ivl;
                 if reparam_ok {
-                    if let Some((lu2, lv2, net_eps2)) = surface_uv_lipschitz(
-                        k,
-                        surface,
-                        face_domain,
-                        &[orig_trim, &reparamed],
-                    )? {
+                    if let Some((lu2, lv2, net_eps2)) =
+                        surface_uv_lipschitz(k, surface, face_domain, &[orig_trim, &reparamed])?
+                    {
                         let lip = (Ivl::from(lu2) * Ivl::from(lu2)
                             + Ivl::from(lv2) * Ivl::from(lv2))
                         .sqrt();
@@ -3963,9 +3956,8 @@ fn prepare_direct_trim_cleanup(
                             if bound_3d.is_finite() && within(bound_3d, target_3d) {
                                 if trim_is_clean(k, &reparamed, surface, face_domain, closed, skip)?
                                 {
-                                    let early = (accept_uv > 0.0 && uv_diff > 0.0).then(|| {
-                                        (orig_trim.clone(), reparamed.clone(), lip, net2)
-                                    });
+                                    let early = (accept_uv > 0.0 && uv_diff > 0.0)
+                                        .then(|| (orig_trim.clone(), reparamed.clone(), lip, net2));
                                     return Ok((
                                         Some((Curve::from(reparamed), bound_3d, early)),
                                         refusal,
@@ -4211,20 +4203,46 @@ fn clean_degenerate_trims(
                     let ends = edge_ends(k, b, e)?;
                     let (bad_s, bad_e) = has_coincident_end_cpts(&orig_trim);
                     let skip_s = if bad_s {
-                        let p0 = orig_trim.nurb_ref()?.cpts().first().copied().map(to_euclid).unwrap_or_default();
-                        is_zero_speed_tangent_end(&orig_trim, 0, EFF_ZERO * (1.0 + p0.max_dimension()), Some(&ends))?
+                        let p0 = orig_trim
+                            .nurb_ref()?
+                            .cpts()
+                            .first()
+                            .copied()
+                            .map(to_euclid)
+                            .unwrap_or_default();
+                        is_zero_speed_tangent_end(
+                            &orig_trim,
+                            0,
+                            EFF_ZERO * (1.0 + p0.max_dimension()),
+                            Some(&ends),
+                        )?
                     } else {
                         false
                     };
                     let skip_e = if bad_e {
-                        let pn = orig_trim.nurb_ref()?.cpts().last().copied().map(to_euclid).unwrap_or_default();
-                        is_zero_speed_tangent_end(&orig_trim, 1, EFF_ZERO * (1.0 + pn.max_dimension()), Some(&ends))?
+                        let pn = orig_trim
+                            .nurb_ref()?
+                            .cpts()
+                            .last()
+                            .copied()
+                            .map(to_euclid)
+                            .unwrap_or_default();
+                        is_zero_speed_tangent_end(
+                            &orig_trim,
+                            1,
+                            EFF_ZERO * (1.0 + pn.max_dimension()),
+                            Some(&ends),
+                        )?
                     } else {
                         false
                     };
                     let dom = surface.natural_uv_domain_with_nurb(k)?;
-                    let closed_u = surface.is_closed(k, &dom, SurfParamType::U, Some(edge_tol), false)?.0;
-                    let closed_v = surface.is_closed(k, &dom, SurfParamType::V, Some(edge_tol), false)?.0;
+                    let closed_u = surface
+                        .is_closed(k, &dom, SurfParamType::U, Some(edge_tol), false)?
+                        .0;
+                    let closed_v = surface
+                        .is_closed(k, &dom, SurfParamType::V, Some(edge_tol), false)?
+                        .0;
                     let (direct, dr) = prepare_direct_trim_cleanup(
                         k,
                         &orig_trim,
@@ -4372,7 +4390,9 @@ fn cut_degenerate_pieces_with_early(
     let prep_edge = |wk: &Kernel, b_ref: &Brep, e: EdgeId| -> Result<EdgeCutPrep> {
         wk.check_cancelled(OP)?;
         match curve_of(b_ref, e)?.kind() {
-            CurveKind::Ellipse(_) => Ok(EdgeCutPrep::Ellipse(prepare_clean_ellipse_edge(wk, b_ref, e)?)),
+            CurveKind::Ellipse(_) => Ok(EdgeCutPrep::Ellipse(prepare_clean_ellipse_edge(
+                wk, b_ref, e,
+            )?)),
             CurveKind::BSpline(s) => {
                 let knots = s.nurb_ref()?.knots().len();
                 if knots == 0 {
@@ -4474,15 +4494,8 @@ fn cut_degenerate_pieces_with_early(
                         edge::replace_3d_curve(b, e, Some(first_c), env)?;
                         let mut follow_up_refusal = None;
                         for _ in 1..knots {
-                            match next_certified_cut(
-                                k,
-                                b,
-                                e,
-                                tol,
-                                moved,
-                                &orig_ends,
-                                orig_end_pts,
-                            )? {
+                            match next_certified_cut(k, b, e, tol, moved, &orig_ends, orig_end_pts)?
+                            {
                                 Ok(Some(CertifiedCut {
                                     curve: c,
                                     gaps: cut_gaps,

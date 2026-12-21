@@ -396,8 +396,7 @@ mod tests {
         };
         let u_ref = ref_expanded(&curve.knots, &curve.multiplicities, curve.points.len(), curve.degree).unwrap();
         assert_eq!(curve.domain(), Some((*u_ref.get(3).unwrap(), *u_ref.get(6).unwrap())));
-        let ctrl: Vec<[f64; 4]> =
-            curve.points.iter().zip(curve.weights.as_ref().unwrap()).map(|(p, w)| homogeneous(*p, *w)).collect();
+        let ctrl: Vec<[f64; 4]> = curve.points.iter().zip(curve.weights.as_ref().unwrap()).map(|(p, w)| homogeneous(*p, *w)).collect();
         for step in 0..=40 {
             let t = -1.0 + 4.0 * (step as f64 / 40.0);
             let got = curve.point(t).unwrap();
@@ -412,9 +411,7 @@ mod tests {
         let surf = BSplineSurface {
             u_degree: 2,
             v_degree: 3,
-            points: (0..5)
-                .map(|i| (0..6).map(|j| [i as f64 * 1.2, j as f64 * 0.9, solidcore::math::det::sin((i * j) as f64)]).collect())
-                .collect(),
+            points: (0..5).map(|i| (0..6).map(|j| [i as f64 * 1.2, j as f64 * 0.9, solidcore::math::det::sin((i * j) as f64)]).collect()).collect(),
             weights: Some((0..5).map(|i| (0..6).map(|j| 0.7 + 0.1 * ((i + j) % 5) as f64).collect()).collect()),
             u_knots: vec![0.0, 1.0, 2.5, 4.0],
             u_multiplicities: vec![3, 1, 1, 3],

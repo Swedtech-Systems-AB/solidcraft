@@ -921,7 +921,12 @@ impl Parts {
         }
     }
 
-    fn of_subset(b: &Brep, face_list: &[FaceId], edge_list: &[EdgeId], vertex_list: &[VertexId]) -> Self {
+    fn of_subset(
+        b: &Brep,
+        face_list: &[FaceId],
+        edge_list: &[EdgeId],
+        vertex_list: &[VertexId],
+    ) -> Self {
         let edges = edge_list
             .iter()
             .map(|&e| (e, edge_geometry_id(b, e)))
@@ -930,10 +935,7 @@ impl Parts {
             .iter()
             .map(|&v| (v, vertex_digests(b, v)))
             .collect();
-        let surfaces = face_list
-            .iter()
-            .map(|&f| (f, surface_id(b, f)))
-            .collect();
+        let surfaces = face_list.iter().map(|&f| (f, surface_id(b, f))).collect();
         let trims = edge_list
             .iter()
             .filter_map(|&e| b.edge(e).ok())

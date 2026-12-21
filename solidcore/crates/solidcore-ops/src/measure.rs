@@ -1080,8 +1080,8 @@ impl Body {
             },
         )??;
         let (lo, hi) = (array(bbox.min()), array(bbox.max()));
-        let valid_box = lo.iter().chain(&hi).all(|v| v.is_finite())
-            && !lo.iter().zip(&hi).any(|(a, b)| a > b);
+        let valid_box =
+            lo.iter().chain(&hi).all(|v| v.is_finite()) && !lo.iter().zip(&hi).any(|(a, b)| a > b);
         Ok((
             MassPropertiesEstimate {
                 requested_accuracy: r.requested_accuracy,

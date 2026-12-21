@@ -3356,7 +3356,10 @@ mod tests {
             1e-3,
         )
         .expect("ok");
-        assert!(wide.is_none_or(|b| b > 1e-3), "expected refusal, got {wide:?}");
+        assert!(
+            wide.is_none_or(|b| b > 1e-3),
+            "expected refusal, got {wide:?}"
+        );
     }
 
     #[test]

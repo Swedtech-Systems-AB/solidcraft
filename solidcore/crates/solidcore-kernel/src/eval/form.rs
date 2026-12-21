@@ -1042,7 +1042,8 @@ fn extent_raw(
             let curve = CurveEval::new(c).ok()?;
             // The point at `t` on the label, a periodic parameter unwrapped next to `near`.
             let at = |t: f64, near: Option<[f64; 2]>| -> Option<[f64; 2]> {
-                let mut q = eval.project_with(&project_starts, curve.point(t)?, near, f64::INFINITY)?;
+                let mut q =
+                    eval.project_with(&project_starts, curve.point(t)?, near, f64::INFINITY)?;
                 if let Some(p) = near {
                     for d in 0..2 {
                         if let Some(Some(per)) = period.get(d) {

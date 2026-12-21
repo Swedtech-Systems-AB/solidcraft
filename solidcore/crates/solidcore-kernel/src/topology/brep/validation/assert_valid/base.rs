@@ -112,11 +112,13 @@ impl Index {
     }
 
     pub(super) fn contains_face(&self, f: crate::topology::FaceId) -> bool {
-        self.members.contains(&(Owner::FaceList, EntityRef::Face(f)))
+        self.members
+            .contains(&(Owner::FaceList, EntityRef::Face(f)))
     }
 
     pub(super) fn contains_edge(&self, e: crate::topology::EdgeId) -> bool {
-        self.members.contains(&(Owner::EdgeList, EntityRef::Edge(e)))
+        self.members
+            .contains(&(Owner::EdgeList, EntityRef::Edge(e)))
     }
 }
 

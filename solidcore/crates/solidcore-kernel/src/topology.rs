@@ -791,7 +791,8 @@ struct HealUndo {
     deleted_surfaces_len: usize,
     surface_owner_cleared: Vec<FaceId>,
     trim_cover_raises: Option<TrimCoverRaises>,
-    geometry_owner_keys: Option<std::collections::BTreeMap<EntityRef, crate::geom::object::ObjectRef>>,
+    geometry_owner_keys:
+        Option<std::collections::BTreeMap<EntityRef, crate::geom::object::ObjectRef>>,
     attributes: Option<AttributeStore>,
 }
 
@@ -2825,8 +2826,7 @@ impl Brep {
             let shell = derive::derived_face_shell(self, f);
             let loops = derive::derived_face_loops(self, f);
             let needs_write = self.faces.get(f).is_some_and(|r| {
-                shell.is_some_and(|s| r.shell != s)
-                    || loops.as_ref().is_some_and(|l| r.loops != *l)
+                shell.is_some_and(|s| r.shell != s) || loops.as_ref().is_some_and(|l| r.loops != *l)
             });
             if needs_write {
                 if let Ok(r) = self.face_mut(f) {
@@ -2844,8 +2844,7 @@ impl Brep {
             let face = derive::derived_loop_face(self, l);
             let edges = derive::derived_loop_edges(self, l);
             let needs_write = self.loops.get(l).is_some_and(|r| {
-                face.is_some_and(|f| r.face != f)
-                    || edges.as_ref().is_some_and(|e| r.edges != *e)
+                face.is_some_and(|f| r.face != f) || edges.as_ref().is_some_and(|e| r.edges != *e)
             });
             if needs_write {
                 if let Ok(r) = self.loop_mut(l) {
@@ -3423,7 +3422,10 @@ mod tests {
         let e0 = b.edge_list()[0];
         let v0 = b.vertex_list()[0];
         let eu0 = b.edge(e0).unwrap().edgeuses[0];
-        let lu0 = b.faceuse(b.face(f0).unwrap().faceuse.unwrap()).unwrap().loopuses[0];
+        let lu0 = b
+            .faceuse(b.face(f0).unwrap().faceuse.unwrap())
+            .unwrap()
+            .loopuses[0];
         b.set_locked_bounding_box(Some(Extent3d::from_bounds(0.0, 0.0, 0.0, 2.0, 3.0, 4.0)));
         let summary = |b: &Brep| {
             format!(

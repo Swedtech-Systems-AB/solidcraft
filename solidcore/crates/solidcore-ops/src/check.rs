@@ -210,8 +210,12 @@ impl Body {
             if trusted {
                 copy.set_validate_only(true);
             }
-            let check =
-                check_brep_scoped_discarding(k, copy, KernelCheckLevel::Level2, ValidityScope::Body)?;
+            let check = check_brep_scoped_discarding(
+                k,
+                copy,
+                KernelCheckLevel::Level2,
+                ValidityScope::Body,
+            )?;
             let Some(edge) = check.tight_uv_trim_edge(copy) else {
                 return Ok(None);
             };

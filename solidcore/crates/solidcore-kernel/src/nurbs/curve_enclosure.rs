@@ -186,10 +186,7 @@ fn ders_basis_core<T: GnScalar>(
     for j in 0..=p {
         ders.set(0, j, ndu.at(j, p));
     }
-    let mut a = MatMut {
-        cols,
-        data: a_buf,
-    };
+    let mut a = MatMut { cols, data: a_buf };
     let du = if (d as isize) < p { d as isize } else { p };
     for r in 0..=p {
         let (mut s1, mut s2) = (0_isize, 1_isize);
@@ -293,9 +290,7 @@ pub(crate) fn ders_basis_ivl_into_slice(
             right.get_mut(..cols),
             a.get_mut(..2 * cols),
         ) {
-            ders_basis_ivl_core(
-                u, k, p, x, d, ndu_s, inv_s, left_s, right_s, a_s, ders_out,
-            );
+            ders_basis_ivl_core(u, k, p, x, d, ndu_s, inv_s, left_s, right_s, a_s, ders_out);
             return;
         }
     }
@@ -406,10 +401,7 @@ fn ders_basis_ivl_core(
     for j in 0..=p {
         ders.set(0, j, ndu.at(j, p));
     }
-    let mut a = MatMut {
-        cols,
-        data: a_buf,
-    };
+    let mut a = MatMut { cols, data: a_buf };
     let du = if (d as isize) < p { d as isize } else { p };
     for r in 0..=p {
         let (mut s1, mut s2) = (0_isize, 1_isize);
@@ -419,7 +411,11 @@ fn ders_basis_ivl_core(
             let rk = r - kk;
             let pk = p - kk;
             if r >= kk {
-                a.set(s2, 0, ivl_mul_recip(a.at(s1, 0), get_inv(inv_buf, pk + 1, rk)));
+                a.set(
+                    s2,
+                    0,
+                    ivl_mul_recip(a.at(s1, 0), get_inv(inv_buf, pk + 1, rk)),
+                );
                 dd = a.at(s2, 0) * ndu.at(rk, pk);
             }
             let j1 = if rk >= -1 { 1 } else { -rk };
@@ -836,7 +832,18 @@ mod tests {
         let mut right = vec![T::of(0.0); cols];
         let mut a = vec![T::of(0.0); 2 * cols];
         let mut out = Mat::zeros(d + 1, cols);
-        ders_basis_core(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, &mut out.data);
+        ders_basis_core(
+            u,
+            k,
+            p,
+            x,
+            d,
+            &mut ndu,
+            &mut left,
+            &mut right,
+            &mut a,
+            &mut out.data,
+        );
         out
     }
 
