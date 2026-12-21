@@ -35,7 +35,6 @@
 
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
-use solidcore::query::api_queries::face_normal_at_edge;
 use solidcore::query::brep::BrepQuery;
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
@@ -49,7 +48,7 @@ use solidcore::topology::brep::p5::{
     find_and_set_infinite_region, remove_topological_edges_and_vertices,
     remove_topological_joins_between_curves,
 };
-use solidcore::topology::brep::sheet::turn_over_sheet;
+use solidcore::topology::brep::sheet::{face_front_at, front_turned_away, turn_over_sheet};
 use solidcore::topology::brep::validation::{validate_and_update_tolerances, CheckLevel};
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
@@ -150,14 +149,12 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Resu
             return Ok(Err(status(e)));
         }
         if let Some((f, e, n)) = front {
-            if let Some(now) = face_front_at(k, &mut b, f, e)? {
-                if now.dot(n) < 0.0 {
-                    match turn_over_sheet(k, &mut b) {
-                        // a body with a closed shell besides the sheet is refused before anything
-                        // turns: it keeps the side the orientation gave it
-                        Ok(()) | Err(solidcore::SolidError::Unsupported { .. }) => {}
-                        Err(e) => return Ok(Err(status(e))),
-                    }
+            if front_turned_away(k, &mut b, f, e, n)? {
+                match turn_over_sheet(k, &mut b) {
+                    // a body with a closed shell besides the sheet is refused before anything
+                    // turns: it keeps the side the orientation gave it
+                    Ok(()) | Err(solidcore::SolidError::Unsupported { .. }) => {}
+                    Err(e) => return Ok(Err(status(e))),
                 }
             }
         }
@@ -193,20 +190,6 @@ fn first_face_front(k: &Kernel, b: &mut Brep) -> solidcore::Result<Option<(FaceI
         return Ok(None);
     };
     Ok(face_front_at(k, b, f, e)?.map(|n| (f, e, n)))
-}
-
-/// The unit normal of face `f`'s front (its upward use) at the middle of its edge `e`; None
-/// when the face has no upward use.
-fn face_front_at(
-    k: &Kernel,
-    b: &mut Brep,
-    f: FaceId,
-    e: EdgeId,
-) -> solidcore::Result<Option<Vec3>> {
-    let Some(fu) = face_p2::upward_faceuse(b, f)? else {
-        return Ok(None);
-    };
-    Ok(Some(face_normal_at_edge(k, b, e, f, fu)?.normal.value))
 }
 
 /// Copies of `bodies` put in one body, unsewn: the first copied, the others merged into it
@@ -849,8 +832,8 @@ mod tests {
         for (o, u, v, [du, dv]) in sides {
             let p = Plane::new(
                 Point3::new(o[0], o[1], o[2]),
-                solidcore::Vec3::new(u[0], u[1], u[2]),
-                solidcore::Vec3::new(v[0], v[1], v[2]),
+                Vec3::new(u[0], u[1], u[2]),
+                Vec3::new(v[0], v[1], v[2]),
                 Vec2::new(1.0, 1.0),
                 &Extent2d::from_bounds(0.0, 0.0, du, dv),
             );
@@ -944,8 +927,8 @@ mod tests {
             let mut g = b.lock();
             let p = Plane::new(
                 Point3::new(3.0, 3.0, 10.0),
-                solidcore::Vec3::new(1.0, 0.0, 0.0),
-                solidcore::Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
                 Vec2::new(1.0, 1.0),
                 &Extent2d::from_bounds(0.0, 0.0, 4.0, 4.0),
             );
@@ -1282,8 +1265,8 @@ mod tests {
         let mut k = Kernel::default();
         let p = Plane::new(
             Point3::new(0.0, 0.0, 0.0),
-            solidcore::Vec3::new(1.0, 0.0, 0.0),
-            solidcore::Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
             Vec2::new(1.0, 1.0),
             &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
         );
