@@ -903,25 +903,202 @@ mod tests {
 
     #[test]
     fn stack_and_heap_derivs_over_cover_exact_points() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let about = [0.4, 0.2, 0.1];
+        let hull_slice = |vals: &[f64]| -> Ivl {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &v in vals {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            Ivl::new(lo, hi)
+        };
+        let samples = [0.2, 0.3, 0.45, 0.5, 0.55, 0.65, 0.7];
         for p in [1_usize, 3, 7, 8] {
             let n = p + 2;
             let mut u = vec![0.0; p + 1];
             u.push(0.5);
             u.extend(std::iter::repeat_n(1.0, p + 1));
             let mut pw = Vec::with_capacity(4 * n);
+            let mut cpts = Vec::with_capacity(n);
+            let mut euclid = [
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            ];
+            let mut a0 = [
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            ];
+            let mut w0 = Vec::with_capacity(n);
             for i in 0..n {
                 let t = i as f64 / (n - 1) as f64;
                 let w = 1.0 + 0.1 * (i % 3) as f64;
-                pw.extend_from_slice(&[t * w, (t * t) * w, (0.25 * t) * w, w]);
+                let pt = [t, t * t, 0.25 * t];
+                pw.extend_from_slice(&[pt[0] * w, pt[1] * w, pt[2] * w, w]);
+                cpts.push(CPoint::new(pt[0] * w, pt[1] * w, pt[2] * w, w));
+                for axis in 0..3 {
+                    euclid[axis].push(pt[axis]);
+                    a0[axis].push(pt[axis] * w);
+                }
+                w0.push(w);
             }
-            let cn = NurbsCurve { p, n, u, pw };
+            // Control-point hull and rational hodograph hulls (1st and 2nd derivatives).
+            let h0: [Ivl; 3] = core::array::from_fn(|axis| hull_slice(&euclid[axis]));
+            let h0_about: [Ivl; 3] = core::array::from_fn(|axis| {
+                Ivl::new(h0[axis].lo - about[axis], h0[axis].hi - about[axis])
+            });
+            let wh0 = hull_slice(&w0);
+            let mut a1 = [Vec::new(), Vec::new(), Vec::new()];
+            let mut w1 = Vec::new();
+            for i in 0..(n - 1) {
+                let denom = u[i + p + 1] - u[i + 1];
+                let scale = p as f64 / denom;
+                for axis in 0..3 {
+                    a1[axis].push((a0[axis][i + 1] - a0[axis][i]) * scale);
+                }
+                w1.push((w0[i + 1] - w0[i]) * scale);
+            }
+            let ha1: [Ivl; 3] = core::array::from_fn(|axis| hull_slice(&a1[axis]));
+            let wh1 = hull_slice(&w1);
+            let h1: [Ivl; 3] = core::array::from_fn(|axis| (ha1[axis] - wh1 * h0[axis]) / wh0);
+            let (ha2, wh2) = if p >= 2 {
+                let mut a2 = [Vec::new(), Vec::new(), Vec::new()];
+                let mut w2 = Vec::new();
+                for i in 0..(n - 2) {
+                    let denom = u[i + p + 1] - u[i + 2];
+                    let scale = (p - 1) as f64 / denom;
+                    for axis in 0..3 {
+                        a2[axis].push((a1[axis][i + 1] - a1[axis][i]) * scale);
+                    }
+                    w2.push((w1[i + 1] - w1[i]) * scale);
+                }
+                (
+                    core::array::from_fn(|axis| hull_slice(&a2[axis])),
+                    hull_slice(&w2),
+                )
+            } else {
+                ([Ivl::from(0.0); 3], Ivl::from(0.0))
+            };
+            let h2: [Ivl; 3] = core::array::from_fn(|axis| {
+                (ha2[axis] - Ivl::from(2.0) * wh1 * h1[axis] - wh2 * h0[axis]) / wh0
+            });
+
+            let cn = NurbsCurve {
+                p,
+                n,
+                u: u.clone(),
+                pw,
+            };
+            let curve = BSplineCurve::from_nurb(NurbCurve::new(cpts, p, u).unwrap(), 3, true);
             let d_mid = curve_derivs_over(&cn, Ivl::new(0.2, 0.7), 2, None).unwrap();
-            let d_about =
-                curve_derivs_over_about(&cn, Ivl::new(0.2, 0.7), 2, None, [0.4, 0.2, 0.1]).unwrap();
+            let d_about = curve_derivs_over_about(&cn, Ivl::new(0.2, 0.7), 2, None, about).unwrap();
             assert_eq!(d_mid.len(), 3);
             assert_eq!(d_about.len(), 3);
-            for v in &d_mid {
-                assert!(v.x.lo <= v.x.hi && v.y.lo <= v.y.hi && v.z.lo <= v.z.hi);
+            let hulls_mid = [h0, h1, h2];
+            let hulls_about = [h0_about, h1, h2];
+            for (name, derivs, hulls) in [
+                ("d_mid", &d_mid, &hulls_mid),
+                ("d_about", &d_about, &hulls_about),
+            ] {
+                for (ord, (v, hull)) in derivs.iter().zip(hulls).enumerate() {
+                    for (axis, ivl) in [v.x, v.y, v.z].into_iter().enumerate() {
+                        assert!(
+                            ivl.is_finite(),
+                            "{name}[{ord}][{axis}] not finite for p={p}"
+                        );
+                        let width = ivl.hi - ivl.lo;
+                        let hull_width = hull[axis].hi - hull[axis].lo;
+                        assert!(
+                            width <= hull_width,
+                            "{name}[{ord}][{axis}] width {width} exceeds hull width {hull_width} \
+                             for p={p}: {ivl:?} vs {:?}",
+                            hull[axis]
+                        );
+                    }
+                }
+            }
+            // Tightness (not soundness) check on the narrower interior subinterval `[0.35, 0.65]`
+            // (still spanning interior knot 0.5): wider intervals such as `[0.2, 0.7]` can widen
+            // past the global control-point/hodograph hull due to interval-arithmetic dependency,
+            // whereas on `[0.35, 0.65]` positions stay within the (shifted) control-point hull
+            // and derivatives stay within the rational hodograph hulls. Soundness is checked
+            // separately below via exact `BSplineCurve::evaluate` containment across `[0.2, 0.7]`.
+            let inner_mid = curve_derivs_over(&cn, Ivl::new(0.35, 0.65), 2, None).unwrap();
+            let inner_about =
+                curve_derivs_over_about(&cn, Ivl::new(0.35, 0.65), 2, None, about).unwrap();
+            for (name, derivs, hulls) in [
+                ("inner_mid", &inner_mid, &hulls_mid),
+                ("inner_about", &inner_about, &hulls_about),
+            ] {
+                for (ord, (v, hull)) in derivs.iter().zip(hulls).enumerate() {
+                    for (axis, ivl) in [v.x, v.y, v.z].into_iter().enumerate() {
+                        assert!(
+                            hull[axis].lo <= ivl.lo && ivl.hi <= hull[axis].hi,
+                            "{name}[{ord}][{axis}] escaped hull for p={p}: {ivl:?} not in {:?}",
+                            hull[axis]
+                        );
+                    }
+                }
+            }
+            let mut saw_nonzero_pos = false;
+            let mut saw_nonzero_d1 = false;
+            let mut saw_nonzero_d2 = false;
+            for &t in &samples {
+                let sides: &[bool] = if t == 0.5 { &[true, false] } else { &[true] };
+                for &from_left in sides {
+                    let exact = curve.evaluate(t, 2, from_left, false).unwrap();
+                    if exact[0].length() > 1e-3 {
+                        saw_nonzero_pos = true;
+                    }
+                    if exact[1].length() > 1e-3 {
+                        saw_nonzero_d1 = true;
+                    }
+                    if exact[2].length() > 1e-3 {
+                        saw_nonzero_d2 = true;
+                    }
+                    for ord in 0..=2 {
+                        let e = exact[ord];
+                        let m = d_mid[ord];
+                        assert!(
+                            m.x.lo <= e.x && e.x <= m.x.hi,
+                            "d_mid[{ord}].x missed {e:?} at p={p} t={t}: {m:?}"
+                        );
+                        assert!(
+                            m.y.lo <= e.y && e.y <= m.y.hi,
+                            "d_mid[{ord}].y missed {e:?} at p={p} t={t}: {m:?}"
+                        );
+                        assert!(
+                            m.z.lo <= e.z && e.z <= m.z.hi,
+                            "d_mid[{ord}].z missed {e:?} at p={p} t={t}: {m:?}"
+                        );
+                        let (ax, ay, az) = if ord == 0 {
+                            (e.x - about[0], e.y - about[1], e.z - about[2])
+                        } else {
+                            (e.x, e.y, e.z)
+                        };
+                        let a = d_about[ord];
+                        assert!(
+                            a.x.lo <= ax && ax <= a.x.hi,
+                            "d_about[{ord}].x missed ({ax},{ay},{az}) at p={p} t={t}: {a:?}"
+                        );
+                        assert!(
+                            a.y.lo <= ay && ay <= a.y.hi,
+                            "d_about[{ord}].y missed ({ax},{ay},{az}) at p={p} t={t}: {a:?}"
+                        );
+                        assert!(
+                            a.z.lo <= az && az <= a.z.hi,
+                            "d_about[{ord}].z missed ({ax},{ay},{az}) at p={p} t={t}: {a:?}"
+                        );
+                    }
+                }
+            }
+            assert!(saw_nonzero_pos && saw_nonzero_d1, "p={p}");
+            if p >= 2 {
+                assert!(saw_nonzero_d2, "p={p}");
             }
         }
     }
