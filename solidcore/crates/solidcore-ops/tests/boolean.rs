@@ -16017,12 +16017,11 @@ impl solidcore_ops::provenance::Provenance for M6CutTag {
 /// with full provenance tags, matching the CAD workflow.
 #[test]
 fn m6_external_shaft_serialized_fixtures_cut_exact() {
-    use solidcore_ops::provenance::Carrier;
-
-    all_fixes();
     use solidcore::threads::{catalogue, types::Side};
+    use solidcore_ops::provenance::Carrier;
     use solidcore_ops::sweep::{screw_sweep_with, ScrewSweepOptions, ScrewWalls};
 
+    all_fixes();
     let groove = catalogue::find("M6")
         .unwrap()
         .modelled_groove(Side::External, None)
@@ -16125,7 +16124,7 @@ fn m6_external_shaft_serialized_fixtures_cut_exact() {
         let report = cut.check(CheckLevel::All).unwrap();
         eprintln!(
             "M6x16 runout {runout} cut {elapsed:?}, full check {:?}",
-            start.elapsed() - elapsed
+            start.elapsed().saturating_sub(elapsed)
         );
         assert!(
             report.is_valid(),
