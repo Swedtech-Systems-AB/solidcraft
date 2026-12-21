@@ -94,15 +94,93 @@ use crate::surface::surface::Surface;
 
 /// A copy-on-write handle to a big arena of a [`Brep`]: `Clone` is a deep copy (as for
 /// a plain `Arena`), [`Shared::share`] is a refcount bump, and the first write through
-/// `DerefMut` of a shared handle copies the arena, so every writer behaves as on an
-/// unshared one. Used by [`Brep::clone_sharing_surface_caches`] for the arenas a query's
-/// snapshot only reads.
-#[derive(Debug)]
-struct Shared<T>(Arc<T>);
+/// `DerefMut` of a shared or non-owning handle copies the arena via [`DetachClone`],
+/// preserving curve owner and cached edge tolerance so detaching never mutates untouched
+/// records. Only an owning B-rep (`owns_identities: true`) keeps its curves' notification
+/// identities on detach; a private [`Brep::clone_sharing_surface_caches`] query scratch
+/// copy (`owns_identities: false`) always detaches with `notify_identity` cleared on its
+/// first write (even if the owning B-rep already detached first, leaving this `Arc`
+/// unique) and then becomes owning, so no two independently notified objects share an
+/// identity.
+struct Shared<T> {
+    inner: Arc<T>,
+    owns_identities: bool,
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+/// Copy-on-write detachment clone for a shared topology arena: preserves curve owner and
+/// cached edge tolerance on every record, and preserves notification identity only when
+/// `keep_notify_identity` is true (the owning B-rep detaching, not a query scratch copy).
+trait DetachClone {
+    fn detach_clone(&self, keep_notify_identity: bool) -> Self;
+}
+
+impl DetachClone for Arena<EdgeId, Edge> {
+    fn detach_clone(&self, keep_notify_identity: bool) -> Self {
+        Self {
+            items: self
+                .items
+                .iter()
+                .map(|slot| {
+                    slot.as_ref().map(|edge| Edge {
+                        vertices: edge.vertices,
+                        edgeuses: edge.edgeuses.clone(),
+                        interval: edge.interval,
+                        tolerance: edge.tolerance,
+                        curve: edge
+                            .curve
+                            .as_ref()
+                            .map(|c| c.detach_copy(keep_notify_identity)),
+                    })
+                })
+                .collect(),
+            live: self.live,
+            _id: PhantomData,
+        }
+    }
+}
+
+impl DetachClone for Arena<EdgeuseId, Edgeuse> {
+    fn detach_clone(&self, keep_notify_identity: bool) -> Self {
+        Self {
+            items: self
+                .items
+                .iter()
+                .map(|slot| {
+                    slot.as_ref().map(|eu| Edgeuse {
+                        edge: eu.edge,
+                        owner: eu.owner,
+                        ccw: eu.ccw,
+                        cw: eu.cw,
+                        vertexuse: eu.vertexuse,
+                        orientation: eu.orientation,
+                        uv_trim_curve: eu
+                            .uv_trim_curve
+                            .as_ref()
+                            .map(|c| c.detach_copy(keep_notify_identity)),
+                        max_edge_face_gap: eu.max_edge_face_gap,
+                        edge_ccw_edge_gap: eu.edge_ccw_edge_gap,
+                        drop_curve_fail: eu.drop_curve_fail.clone(),
+                    })
+                })
+                .collect(),
+            live: self.live,
+            _id: PhantomData,
+        }
+    }
+}
 
 impl<T> Shared<T> {
     fn share(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            inner: Arc::clone(&self.inner),
+            owns_identities: false,
+        }
     }
 
     fn copy(&self, share: bool) -> Self
@@ -119,26 +197,37 @@ impl<T> Shared<T> {
 
 impl<T: Default> Default for Shared<T> {
     fn default() -> Self {
-        Self(Arc::default())
+        Self {
+            inner: Arc::default(),
+            owns_identities: true,
+        }
     }
 }
 
 impl<T: Clone> Clone for Shared<T> {
     fn clone(&self) -> Self {
-        Self(Arc::new((*self.0).clone()))
+        Self {
+            inner: Arc::new((*self.inner).clone()),
+            owns_identities: true,
+        }
     }
 }
 
 impl<T> core::ops::Deref for Shared<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.0
+        &self.inner
     }
 }
 
-impl<T: Clone> core::ops::DerefMut for Shared<T> {
+impl<T: DetachClone + Clone> core::ops::DerefMut for Shared<T> {
     fn deref_mut(&mut self) -> &mut T {
-        Arc::make_mut(&mut self.0)
+        if !self.owns_identities || Arc::get_mut(&mut self.inner).is_none() {
+            let copy = self.inner.detach_clone(self.owns_identities);
+            self.inner = Arc::new(copy);
+            self.owns_identities = true;
+        }
+        Arc::make_mut(&mut self.inner)
     }
 }
 
@@ -1104,8 +1193,9 @@ impl core::ops::Deref for BrepEdit<'_> {
 
 impl Brep {
     /// The copy constructor; with `share` the edge and edge use arenas (the bulk of a
-    /// clone: their curves) are shared copy-on-write instead of copied, so their curves
-    /// keep their owners until a write copies the arena.
+    /// clone: their curves) are shared copy-on-write instead of copied. A write copies
+    /// the arena via [`DetachClone`], keeping curve owners and cached edge tolerances
+    /// while clearing `notify_identity` on the shared scratch copy.
     fn copy(&self, share: bool) -> Self {
         // a copy is another value: its fields take an origin of their own
         let origin = Origin::new();
@@ -3834,5 +3924,166 @@ mod tests {
             Some(kept)
         );
         assert_eq!(other.issued_brep_serial(b.notify_identity()), None);
+    }
+
+    /// Rejecting or keeping a local rollback while a `clone_sharing_surface_caches` snapshot
+    /// is retained preserves owner, cached edge tolerance, and notification identity on all
+    /// untouched edge curves and edgeuse UV trim curves; a write on the sharing snapshot side
+    /// preserves owner and cached edge tolerance while clearing `notify_identity` so no two
+    /// independently notified objects hold one identity.
+    #[test]
+    fn with_local_rollback_preserves_untouched_curves_when_sharing_snapshot() {
+        let mut k = crate::kernel::Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0)
+                .unwrap();
+        for f in b.face_list().to_vec() {
+            trimming_tools::create_uv_trim_curves(&k, &mut b, f).unwrap();
+        }
+        let edges = b.edge_list().to_vec();
+        assert!(edges.len() >= 2);
+        let (e0, e1) = (edges[0], edges[1]);
+        let trim_eus: Vec<EdgeuseId> = b
+            .edgeuses
+            .iter()
+            .filter_map(|(id, eu)| eu.uv_trim_curve.as_ref().map(|_| id))
+            .collect();
+        assert!(trim_eus.len() >= 2);
+        let (eu0, eu1) = (trim_eus[0], trim_eus[1]);
+
+        // Issue notification identities and cached zone tolerances on untouched records.
+        let e1_curve = b.edge_mut(e1).unwrap().curve.as_mut().unwrap();
+        let e1_owner = e1_curve.owner();
+        assert!(e1_owner.is_some());
+        e1_curve.set_owner_zone_tol_3d(Some(0.0125));
+        let e1_notify = k
+            .context
+            .geometry_key(e1_curve.notify_identity_slot())
+            .unwrap();
+        assert_eq!(e1_curve.notify_key(), Some(e1_notify));
+
+        let eu1_trim = b.edgeuse_mut(eu1).unwrap().uv_trim_curve.as_mut().unwrap();
+        let eu1_owner = eu1_trim.owner();
+        assert!(eu1_owner.is_some());
+        eu1_trim.set_owner_zone_tol_3d(Some(0.025));
+        let eu1_notify = k
+            .context
+            .geometry_key(eu1_trim.notify_identity_slot())
+            .unwrap();
+        assert_eq!(eu1_trim.notify_key(), Some(eu1_notify));
+
+        let e0_tol_before = b.edge(e0).unwrap().tolerance;
+        let eu0_orient_before = b.edgeuse(eu0).unwrap().orientation;
+        let stamps_before = b.write_stamps();
+
+        // 1. Rejected local edit while a sharing snapshot is retained.
+        let _snap_rejected = b.clone_sharing_surface_caches();
+        let rejected: Result<()> = b.with_local_rollback(
+            |b| {
+                b.edge_mut(e0)?.tolerance = 0.5;
+                b.edgeuse_mut(eu0)?.orientation = OrientType::Opposite;
+                Err(SolidError::invalid_input("test", "reject"))
+            },
+            Result::is_ok,
+        );
+        assert!(rejected.is_err());
+        assert_eq!(b.edge(e0).unwrap().tolerance, e0_tol_before);
+        assert_eq!(b.edgeuse(eu0).unwrap().orientation, eu0_orient_before);
+        assert_eq!(b.write_stamps(), stamps_before);
+
+        let e1_after = b.edge(e1).unwrap().curve.as_ref().unwrap();
+        assert_eq!(e1_after.owner(), e1_owner);
+        assert_eq!(e1_after.owner_zone_tol_3d(), Some(0.0125));
+        assert_eq!(e1_after.notify_key(), Some(e1_notify));
+
+        let eu1_after = b.edgeuse(eu1).unwrap().uv_trim_curve.as_ref().unwrap();
+        assert_eq!(eu1_after.owner(), eu1_owner);
+        assert_eq!(eu1_after.owner_zone_tol_3d(), Some(0.025));
+        assert_eq!(eu1_after.notify_key(), Some(eu1_notify));
+
+        // 2. Kept local edit while a sharing snapshot is retained.
+        let _snap_kept = b.clone_sharing_surface_caches();
+        b.with_local_rollback(
+            |b| {
+                b.edge_mut(e0)?.tolerance = 0.25;
+                b.edgeuse_mut(eu0)?.orientation = OrientType::Opposite;
+                Ok(())
+            },
+            Result::is_ok,
+        )
+        .unwrap();
+        assert_eq!(b.edge(e0).unwrap().tolerance, 0.25);
+        assert_eq!(b.edgeuse(eu0).unwrap().orientation, OrientType::Opposite);
+
+        let e1_kept = b.edge(e1).unwrap().curve.as_ref().unwrap();
+        assert_eq!(e1_kept.owner(), e1_owner);
+        assert_eq!(e1_kept.owner_zone_tol_3d(), Some(0.0125));
+        assert_eq!(e1_kept.notify_key(), Some(e1_notify));
+
+        let eu1_kept = b.edgeuse(eu1).unwrap().uv_trim_curve.as_ref().unwrap();
+        assert_eq!(eu1_kept.owner(), eu1_owner);
+        assert_eq!(eu1_kept.owner_zone_tol_3d(), Some(0.025));
+        assert_eq!(eu1_kept.notify_key(), Some(eu1_notify));
+
+        // 3. Snapshot-side write detaches the scratch copy without duplicating `notify_identity`
+        // and leaves the live B-rep untouched.
+        let mut snap_write = b.clone_sharing_surface_caches();
+        snap_write.edge_mut(e0).unwrap().tolerance = 0.75;
+        snap_write.edgeuse_mut(eu0).unwrap().orientation = OrientType::Same;
+        let snap_e1 = snap_write.edge(e1).unwrap().curve.as_ref().unwrap();
+        assert_eq!(snap_e1.owner(), e1_owner);
+        assert_eq!(snap_e1.owner_zone_tol_3d(), Some(0.0125));
+        assert_eq!(snap_e1.notify_key(), None);
+        let snap_eu1 = snap_write
+            .edgeuse(eu1)
+            .unwrap()
+            .uv_trim_curve
+            .as_ref()
+            .unwrap();
+        assert_eq!(snap_eu1.owner(), eu1_owner);
+        assert_eq!(snap_eu1.owner_zone_tol_3d(), Some(0.025));
+        assert_eq!(snap_eu1.notify_key(), None);
+        assert_eq!(b.edge(e0).unwrap().tolerance, 0.25);
+        assert_eq!(
+            b.edge(e1).unwrap().curve.as_ref().unwrap().notify_key(),
+            Some(e1_notify)
+        );
+
+        // 4. Reverse order: the live B-rep writes first (detaching its Arc while keeping its
+        // notification identities), leaving the retained sharing snapshot's Arc unique; a
+        // subsequent write on the snapshot must still clear `notify_identity` on its untouched
+        // curves while preserving owner and cached edge tolerance.
+        let mut snap_reverse = b.clone_sharing_surface_caches();
+        b.edge_mut(e0).unwrap().tolerance = 0.125;
+        b.edgeuse_mut(eu0).unwrap().orientation = OrientType::Same;
+        snap_reverse.edge_mut(e0).unwrap().tolerance = 0.875;
+        snap_reverse.edgeuse_mut(eu0).unwrap().orientation = OrientType::Opposite;
+        let rev_e1 = snap_reverse.edge(e1).unwrap().curve.as_ref().unwrap();
+        assert_eq!(rev_e1.owner(), e1_owner);
+        assert_eq!(rev_e1.owner_zone_tol_3d(), Some(0.0125));
+        assert_eq!(rev_e1.notify_key(), None);
+        let rev_eu1 = snap_reverse
+            .edgeuse(eu1)
+            .unwrap()
+            .uv_trim_curve
+            .as_ref()
+            .unwrap();
+        assert_eq!(rev_eu1.owner(), eu1_owner);
+        assert_eq!(rev_eu1.owner_zone_tol_3d(), Some(0.025));
+        assert_eq!(rev_eu1.notify_key(), None);
+        assert_eq!(b.edge(e0).unwrap().tolerance, 0.125);
+        assert_eq!(
+            b.edge(e1).unwrap().curve.as_ref().unwrap().notify_key(),
+            Some(e1_notify)
+        );
+        assert_eq!(
+            b.edgeuse(eu1)
+                .unwrap()
+                .uv_trim_curve
+                .as_ref()
+                .unwrap()
+                .notify_key(),
+            Some(eu1_notify)
+        );
     }
 }
