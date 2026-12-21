@@ -1619,15 +1619,14 @@ fn copy_uv_trim_curves_of_other_face(
             verdicts = Some(out);
         }
     }
-    let verdicts = match verdicts {
-        Some(v) => v,
-        None => {
-            let mut out = Vec::with_capacity(to_check.len());
-            for &(_, other_eu, new_eu, check) in &to_check {
-                out.push(carries(k, brep, other_eu, new_eu, check)?);
-            }
-            out
+    let verdicts = if let Some(v) = verdicts {
+        v
+    } else {
+        let mut out = Vec::with_capacity(to_check.len());
+        for &(_, other_eu, new_eu, check) in &to_check {
+            out.push(carries(k, brep, other_eu, new_eu, check)?);
         }
+        out
     };
     for (&(cand_i, _, _, check), ok) in to_check.iter().zip(verdicts) {
         if let Some(slot) = keep.get_mut(cand_i) {
