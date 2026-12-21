@@ -38,6 +38,7 @@ use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use crate::nurbs::srf_tool::p3::join;
 use crate::primitive::api_curve_ops::make_curves_compatible;
+use crate::query::api_queries::face_normal_at_edge;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::Surface;
 use crate::surface::surface::SurfaceKind;
@@ -53,8 +54,8 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::face::p2::{loops, surface as face_surface, uv_domain};
 use crate::topology::loopuse;
 use crate::topology::topology_traverser::Marks;
-use crate::topology::{Brep, FaceId, ShellId};
-use crate::EntityRef;
+use crate::topology::{Brep, EdgeId, FaceId, ShellId};
+use crate::{EntityRef, Vec3};
 
 /// A new body of one face on `surface` over its whole natural box, at `tolerance`, and that
 /// face.
@@ -205,7 +206,7 @@ pub struct Merged {
     pub faces: Vec<(FaceId, FaceId)>,
     /// Each edge of the sheet and the edge of `brep` it is now part of, or `None` for an edge
     /// that is gone (between two faces merged into one).
-    pub edges: Vec<(crate::topology::EdgeId, Option<crate::topology::EdgeId>)>,
+    pub edges: Vec<(EdgeId, Option<EdgeId>)>,
 }
 
 /// A copy of `b` with its faces merged across every edge between two faces of one surface and
@@ -224,7 +225,6 @@ pub struct Merged {
 /// leave exactly one face.
 pub fn merged_faces(k: &mut Kernel, b: &Brep) -> Result<Merged> {
     use crate::topology::brep::p1::{edges, faces};
-    use crate::topology::EdgeId;
     use std::collections::BTreeMap;
 
     let (mut c, map) = crate::topology::brep::p3::brep_copy_mapped(k, b)?;
@@ -387,6 +387,35 @@ pub fn turn_over_sheet(k: &Kernel, b: &mut Brep) -> Result<()> {
     }
     b.refresh_cached_topology();
     Ok(())
+}
+
+/// The unit normal of face `f`'s front (its upward use) at the middle of its edge `e`; None
+/// when the face has no upward use.
+///
+/// # Errors
+///
+/// Those of [`face_normal_at_edge`].
+pub fn face_front_at(k: &Kernel, b: &mut Brep, f: FaceId, e: EdgeId) -> Result<Option<Vec3>> {
+    let Some(fu) = fp2::upward_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    Ok(Some(face_normal_at_edge(k, b, e, f, fu)?.normal.value))
+}
+
+/// Whether face `f`'s front at its edge `e` ([`face_front_at`]) now points away from `before`,
+/// the front read there earlier: the face was turned over since. False when it has no front.
+///
+/// # Errors
+///
+/// Those of [`face_front_at`].
+pub fn front_turned_away(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    e: EdgeId,
+    before: Vec3,
+) -> Result<bool> {
+    Ok(face_front_at(k, b, f, e)?.is_some_and(|now| now.dot(before) < 0.0))
 }
 
 /// The faces of the open shell `s`, each once, in the order of their uses.
@@ -927,7 +956,6 @@ const OP_SHEET_OF: &str = "topology::brep::sheet::sheet_of";
 mod tests {
     use super::*;
     use crate::nurbs::math::NOW;
-    use crate::topology::EdgeId;
 
     /// Independently constructed exact spline surfaces S(u,v) = (u,v,uv) have
     /// trims overlapping on [1/4,3/4] x [1/8,7/8]. The intersection curves form
