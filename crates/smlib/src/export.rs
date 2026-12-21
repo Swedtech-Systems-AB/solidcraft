@@ -1911,11 +1911,11 @@ impl Carried {
         }
     }
 
-    /// Whether a token over this thread's work counts its polls (a limit of work): polled on
-    /// several threads at once they would count in another order, and the work would stop at
-    /// another point, so such an export stays on this thread.
+    /// Whether any token in this thread's cancellation chain counts or observes polls (a poll
+    /// limit, fuel budget, or proof observer): polled on several threads at once they would
+    /// observe polls in worker scheduling order, so such an export stays on this thread.
     fn counts_polls(&self) -> bool {
-        let counts = |t: &solidcore_ops::cancel::CancelToken| t.polls().is_some();
+        let counts = solidcore_ops::cancel::CancelToken::counts_polls;
         self.token.as_ref().is_some_and(counts) || crate::stop::token().as_ref().is_some_and(counts)
     }
 
@@ -1935,7 +1935,10 @@ impl Carried {
 /// `work(base, slice)` on `items` cut into `workers` slices (`base` the index of the slice's
 /// first item), the first on this thread and the others on threads of their own (`name`, the
 /// kernel's stack) under `carried`: the answers in the items' order, the first error in that
-/// order. `what` names the work in the errors of a thread that cannot start or panics.
+/// order. `what` names the work in the errors of a thread that cannot start or panics. Every
+/// spawned worker is explicitly joined before returning an error (converting worker panics to
+/// `Invalid`); if spawning a worker fails, already-spawned workers are joined and the spawn
+/// error is returned without running the calling chunk.
 fn on_workers<T: Sync, R: Send>(
     items: &[T],
     workers: usize,
@@ -1949,22 +1952,39 @@ fn on_workers<T: Sync, R: Send>(
         let mut slices = items.chunks(size).enumerate();
         let first = slices.next();
         let mut handles = Vec::new();
+        let mut spawn_err = None;
         for (ci, slice) in slices {
             let carried = carried.clone();
-            let h = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name(name.to_owned())
                 .stack_size(8 << 20)
                 .spawn_scoped(scope, move || carried.within(|| work(ci * size, slice)))
-                .map_err(|_| invalid(format!("{what} worker spawn failed")))?;
-            handles.push(h);
+            {
+                Ok(h) => handles.push(h),
+                Err(_) => {
+                    spawn_err = Some(invalid(format!("{what} worker spawn failed")));
+                    break;
+                }
+            }
         }
-        let mut out = Vec::with_capacity(handles.len() + 1);
-        if let Some((ci, slice)) = first {
-            out.push(work(ci * size, slice)?);
-        }
+        let first_res = if spawn_err.is_none() { first.map(|(ci, slice)| work(ci * size, slice)) } else { None };
+        let mut worker_results = Vec::with_capacity(handles.len());
         for h in handles {
-            let part = h.join().map_err(|_| invalid(format!("{what} worker panicked")))??;
-            out.push(part);
+            let res = match h.join() {
+                Ok(r) => r,
+                Err(_) => Err(invalid(format!("{what} worker panicked"))),
+            };
+            worker_results.push(res);
+        }
+        if let Some(err) = spawn_err {
+            return Err(err);
+        }
+        let mut out = Vec::with_capacity(worker_results.len() + usize::from(first_res.is_some()));
+        if let Some(res) = first_res {
+            out.push(res?);
+        }
+        for res in worker_results {
+            out.push(res?);
         }
         Ok(out)
     });

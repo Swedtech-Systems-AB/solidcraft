@@ -1321,14 +1321,69 @@ mod worker_tests {
         assert_eq!(run(), expect(true), "a stop reaches every worker");
     }
 
-    /// Under a token that counts its polls (a limit of work) the export stays on its thread: on
-    /// several threads the polls would count in another order and the work stop elsewhere.
+    /// Under a token that counts or observes its polls (a poll limit, fuel budget, or proof
+    /// observer) the export stays on its thread: on several threads polls would be observed in
+    /// worker scheduling order. Nesting an ordinary cancellation scope inside a counted one
+    /// still counts polls.
     #[test]
     fn an_export_under_a_counted_token_stays_on_its_thread() {
         assert!(!Carried::here().counts_polls());
+        let ordinary = CancelToken::new();
+        assert!(!solidcore_ops::cancel::within(&ordinary, || Carried::here().counts_polls()));
         let counted = CancelToken::after_polls(u64::MAX);
         assert!(solidcore_ops::cancel::within(&counted, || Carried::here().counts_polls()));
+        assert!(
+            solidcore_ops::cancel::within(&counted, || solidcore_ops::cancel::within(&ordinary, || Carried::here().counts_polls())),
+            "an ordinary scope nested inside a counted scope still spends the counted parent's budget"
+        );
         let (limited, _) = crate::stop::within_polls(u64::MAX, || Carried::here().counts_polls());
         assert!(limited);
+        let (nested_ops_in_stop, _) =
+            crate::stop::within_polls(u64::MAX, || solidcore_ops::cancel::within(&ordinary, || Carried::here().counts_polls()));
+        assert!(nested_ops_in_stop);
+    }
+
+    /// Every worker is explicitly joined before returning an error, so a later worker panic
+    /// never unwinds out of `std::thread::scope`, the first error in item order is propagated,
+    /// and a worker panic becomes [`ExportError::Invalid`].
+    #[test]
+    fn on_workers_joins_every_worker_and_returns_first_error_in_order() {
+        let items: Vec<u32> = (0..9).collect();
+        let carried = Carried::here();
+
+        // Calling chunk (base 0) returns Err while worker 1 panics: must return chunk 0's error
+        // without unwinding.
+        let err = on_workers(&items, 3, &carried, ("smlib-export-test", "test"), |base, _slice| -> Res<Vec<u32>> {
+            match base {
+                0 => Err(invalid("first chunk error")),
+                3 => panic!("worker 1 panic"),
+                _ => Ok(vec![base as u32]),
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, ExportError::Invalid(ref msg) if msg == "first chunk error"), "{err:?}");
+
+        // Worker 1 returns Err while worker 2 panics: must return worker 1's error without
+        // unwinding.
+        let err = on_workers(&items, 3, &carried, ("smlib-export-test", "test"), |base, _slice| -> Res<Vec<u32>> {
+            match base {
+                0 => Ok(vec![0]),
+                3 => Err(invalid("worker 1 error")),
+                _ => panic!("worker 2 panic"),
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, ExportError::Invalid(ref msg) if msg == "worker 1 error"), "{err:?}");
+
+        // Worker 1 panics while worker 2 returns Err: must convert worker 1's panic to Invalid.
+        let err = on_workers(&items, 3, &carried, ("smlib-export-test", "test"), |base, _slice| -> Res<Vec<u32>> {
+            match base {
+                0 => Ok(vec![0]),
+                3 => panic!("worker 1 panic"),
+                _ => Err(invalid("worker 2 error")),
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, ExportError::Invalid(ref msg) if msg.contains("panicked")), "{err:?}");
     }
 }
