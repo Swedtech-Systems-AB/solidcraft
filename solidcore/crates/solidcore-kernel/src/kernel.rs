@@ -2569,15 +2569,12 @@ impl Kernel {
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
-                hold_trim_raise: Cell::new(false),
-                refit_raising_trims: Cell::new(false),
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
-                cover_across_sweeps: Cell::new(false),
-                cover_spline_by_analytic: Cell::new(false),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
+                ..Caches::default()
             },
             context: context.metadata_copy(),
             upstream_ub_passed: Vec::new(),
