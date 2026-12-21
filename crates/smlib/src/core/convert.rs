@@ -1192,7 +1192,8 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
                     // plane parameters are distances along unit placement axes (SmExtent2d::Scale)
                     let s = p.uv_scale();
                     let scale = |x: f64, by: f64| if is_infinite(x) { x } else { x * by };
-                    (umin, vmin, umax, vmax) = (scale(step.u_min(), s.x), scale(step.v_min(), s.y), scale(step.u_max(), s.x), scale(step.v_max(), s.y));
+                    (umin, vmin, umax, vmax) =
+                        (scale(step.u_min(), s.x), scale(step.v_min(), s.y), scale(step.u_max(), s.x), scale(step.v_max(), s.y));
                 }
             }
             dst.i(FACE_LOOP_COUNT).push(i64::try_from(fd.num_loops).map_err(|_| bad("count"))?);
@@ -2806,11 +2807,8 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         let mut nurbs_cursor = job.nurbs_cursor;
         let mut surface: Surface = if form {
             let nurbs = bspline_surface_3d(f, &mut nurbs_cursor)?;
-            let written = if ty == SURFACE_CYLINDER_I && f.0.preserve_thread_cylinders {
-                cylinder_on_written_form(wk, f, job.j_cyl, &nurbs)?
-            } else {
-                None
-            };
+            let written =
+                if ty == SURFACE_CYLINDER_I && f.0.preserve_thread_cylinders { cylinder_on_written_form(wk, f, job.j_cyl, &nurbs)? } else { None };
             let found = match written {
                 Some(cylinder) => Some(cylinder),
                 None => analytic_of_nurbs(wk, &nurbs, ty, xsect)?,
@@ -2868,8 +2866,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     origin += z * vmin;
                     let p = placement(origin, z, x)?;
                     cone = Some(
-                        Cone::create_canonical(wk, &p, bottom.max(0.0), top.max(0.0), height, false, false)
-                            .map_err(sc("SmCone::CreateCanonical")),
+                        Cone::create_canonical(wk, &p, bottom.max(0.0), top.max(0.0), height, false, false).map_err(sc("SmCone::CreateCanonical")),
                     );
                     domain = extent2d(domain.u_min(), 0.0, domain.u_max(), height)?;
                 }
@@ -3270,11 +3267,7 @@ pub(crate) fn update_sheet_edge_tolerances(body: &Body, a: &Arrays) -> Result<()
     let zone = get(f.r(TOLERANCE), 0)? / 2.0;
     let edge_tols = f.r(EDGE_TOLERANCE);
     let vert_tols = f.r(VERTEX_TOLERANCE);
-    let least = edge_tols
-        .iter()
-        .chain(vert_tols.iter())
-        .map(|&t| t / 2.0)
-        .fold(zone, f64::min);
+    let least = edge_tols.iter().chain(vert_tols.iter()).map(|&t| t / 2.0).fold(zone, f64::min);
     let brep_tol = if least.is_finite() && least > 0.0 { least } else { zone };
     let face_edge_min = edge_tols.iter().map(|&t| t / 2.0).fold(f64::INFINITY, f64::min);
     let face_tol = if face_edge_min.is_finite() { face_edge_min.min(zone) } else { zone }.max(brep_tol);

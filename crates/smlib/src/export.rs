@@ -1719,9 +1719,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
                 let h = std::thread::Builder::new()
                     .name("smlib-export-face".to_owned())
                     .stack_size(8 << 20)
-                    .spawn_scoped(scope, move || {
-                        slice.iter().enumerate().map(|(off, &f)| build_ref(base + off, f)).collect::<Res<Vec<b::Face>>>()
-                    })
+                    .spawn_scoped(scope, move || slice.iter().enumerate().map(|(off, &f)| build_ref(base + off, f)).collect::<Res<Vec<b::Face>>>())
                     .map_err(|_| invalid("export face_records worker spawn failed"))?;
                 handles.push(h);
             }
@@ -1921,10 +1919,7 @@ struct ExportPoolHeld;
 
 impl ExportPoolHeld {
     fn take() -> Option<Self> {
-        EXPORT_POOL_BUSY
-            .compare_exchange(false, true, std::sync::atomic::Ordering::Acquire, std::sync::atomic::Ordering::Relaxed)
-            .ok()
-            .map(|_| Self)
+        EXPORT_POOL_BUSY.compare_exchange(false, true, std::sync::atomic::Ordering::Acquire, std::sync::atomic::Ordering::Relaxed).ok().map(|_| Self)
     }
 }
 

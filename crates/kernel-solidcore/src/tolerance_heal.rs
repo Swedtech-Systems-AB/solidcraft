@@ -198,10 +198,7 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
     let healed = if skipped_by_check { Ok(None) } else { curve_cusp_heal_of(body, own, &mut ops_was_settled) };
     let settled = crate::validation::settled(body)
         || (ops_was_settled && !stopped() && !crate::watch::cancelled())
-        || (skipped_by_check
-            && !stopped()
-            && !crate::watch::cancelled()
-            && body.smlib_kept().is_some());
+        || (skipped_by_check && !stopped() && !crate::watch::cancelled() && body.smlib_kept().is_some());
     if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.cusps = Some(crate::validation::Heal { untaken, on }));
@@ -511,10 +508,7 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
     };
     let settled = crate::validation::settled(body)
         || (ops_was_settled && !stopped() && !crate::watch::cancelled())
-        || (skipped_by_check
-            && !stopped()
-            && !crate::watch::cancelled()
-            && crate::validation::tried(body).cusps.is_some());
+        || (skipped_by_check && !stopped() && !crate::watch::cancelled() && crate::validation::tried(body).cusps.is_some());
     if let Some(untaken) = untaken.filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.seams = Some(crate::validation::Heal { untaken, on }));

@@ -416,8 +416,7 @@ fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
     // `POOL_BUSY` contention and healed copies hit `FaceMassMemo` populated by their read copy.
     // Lighter bodies run in parallel across outer threads as before.
     const HEAVY_FACES: usize = 500;
-    let (mut heavy, mut light): (Vec<&crate::Body>, Vec<&crate::Body>) =
-        to_measure.into_iter().partition(|b| b.face_count() >= HEAVY_FACES);
+    let (mut heavy, mut light): (Vec<&crate::Body>, Vec<&crate::Body>) = to_measure.into_iter().partition(|b| b.face_count() >= HEAVY_FACES);
     heavy.sort_by_key(|a| std::cmp::Reverse(a.face_count()));
     for body in heavy {
         if until.cancelled() {

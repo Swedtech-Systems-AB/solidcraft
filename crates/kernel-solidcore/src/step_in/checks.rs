@@ -281,13 +281,7 @@ fn heal_parts(
     }
     let done: Vec<ItemHeal> = {
         let outcomes: &[Outcome] = outcomes;
-        let face_count_of = |idx: usize| {
-            items
-                .get(idx)
-                .and_then(|(_, of)| of.first())
-                .and_then(|&j| jobs.get(j))
-                .map_or(0, |j| j.body.face_count())
-        };
+        let face_count_of = |idx: usize| items.get(idx).and_then(|(_, of)| of.first()).and_then(|&j| jobs.get(j)).map_or(0, |j| j.body.face_count());
         // Dispatch heaviest bodies first (LPT) so large parts start immediately alongside small
         // ones, while capping simultaneous heavy heals (>= 500 faces) to at most 2 so multi-part
         // imports with many large failing bodies never hold 3-4 full healing clones in RAM at once
@@ -438,10 +432,8 @@ fn run(
                         fb.cmp(&fa).then(a.cmp(&b))
                     });
                     let ran = crate::par::map_on_threads(&order, workers.max(1), |&idx| {
-                        let outcome = jobs.get(idx).map_or_else(
-                            || Outcome::CouldNotRun("SMLib's check could not run: job index out of bounds".into()),
-                            check,
-                        );
+                        let outcome =
+                            jobs.get(idx).map_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: job index out of bounds".into()), check);
                         shared.item_finished();
                         outcome
                     });

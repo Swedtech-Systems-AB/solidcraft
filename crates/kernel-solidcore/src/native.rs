@@ -488,8 +488,7 @@ pub(crate) fn smlib_record_prepared_with(
         solidcraft_smlib::Brep::from_record(record, true)
     }
     .map_err(|e| crate::smlib_error("SMLib", e))?;
-    let (canonical, body_order, prepared, exported) =
-        brep.to_native_prepared().map_err(|e| KernelError::Failed(e.to_string()))?;
+    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| KernelError::Failed(e.to_string()))?;
     let smlib_order = numbering_from(record, &canonical, &body_order);
     Ok((brep, smlib_order, canonical, body_order, prepared, exported))
 }
@@ -526,11 +525,7 @@ fn numbering_from(
 
 /// Whether `back` put back into SMLib's own face and edge order (`order`: where SMLib's face and
 /// edge `i` are in `back`) numbers faces and edges as `record` does, without cloning `back`.
-fn same_numbering_reordered(
-    a: &solidcore_record::brep::Brep,
-    b: &solidcore_record::brep::Brep,
-    order: &solidcraft_smlib::history::Order,
-) -> bool {
+fn same_numbering_reordered(a: &solidcore_record::brep::Brep, b: &solidcore_record::brep::Brep, order: &solidcraft_smlib::history::Order) -> bool {
     use solidcore_record::brep::Loop;
     let permutation = |to: &[usize], n: usize| -> Option<Vec<usize>> {
         if to.is_empty() {
@@ -549,11 +544,7 @@ fn same_numbering_reordered(
         }
         Some(from)
     };
-    if !order.pieces.is_empty()
-        || a.faces.len() != b.faces.len()
-        || a.edges.len() != b.edges.len()
-        || a.vertices.len() != b.vertices.len()
-    {
+    if !order.pieces.is_empty() || a.faces.len() != b.faces.len() || a.edges.len() != b.edges.len() || a.vertices.len() != b.vertices.len() {
         return false;
     }
     // Validate both permutations; `order.faces[i]` is the canonical index of SMLib's face `i`,
@@ -1030,11 +1021,7 @@ mod tests {
                 }
             }
         }
-        let order = solidcraft_smlib::history::Order {
-            faces: (0..nf).rev().collect(),
-            edges: (0..ne).rev().collect(),
-            pieces: Vec::new(),
-        };
+        let order = solidcraft_smlib::history::Order { faces: (0..nf).rev().collect(), edges: (0..ne).rev().collect(), pieces: Vec::new() };
         assert!(!same_numbering(&orig, &permuted));
         assert!(same_numbering_reordered(&orig, &permuted, &order));
         let mut wrong = order.clone();
