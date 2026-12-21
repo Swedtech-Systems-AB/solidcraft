@@ -74,8 +74,8 @@ fn lock(memo: &Mutex<FaceBoxMemo>) -> std::sync::MutexGuard<'_, FaceBoxMemo> {
     memo.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Kernel-only salt for tolerance-independent face geometry digests (such as `FaceMassMemo`,
-/// whose integration never reads entity or body tolerances). `None` when
+/// Kernel-only salt for entity-tolerance-free face geometry digests (used by `FaceMassMemo`,
+/// which folds the face's own tolerance into its key separately). `None` when
 /// [`Kernel::memoize_curve_caches`] is off.
 pub(crate) fn geometry_salt(k: &Kernel) -> Option<ContentId> {
     let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
@@ -88,8 +88,11 @@ pub(crate) fn geometry_salt(k: &Kernel) -> Option<ContentId> {
 
 /// Content digest of a face's geometry and oriented topology without entity/body tolerances:
 /// surface, UV domain, trim flag, faceuse/loopuse/edgeuse orientations, UV trims, edge
-/// curves/intervals, and vertex positions/UV points. Used by `FaceMassMemo` so unchanged faces
-/// reuse their exact mass summands across tolerance-only heals (e.g. `tighten_wide_tolerances`).
+/// curves/intervals, and vertex positions/UV points. Used by `FaceMassMemo` (which folds the
+/// face's own tolerance into its key separately) so faces whose geometry and face tolerance
+/// did not change reuse their exact mass summands across edge/vertex-only heals and repeated
+/// queries (a heal that changes a face's tolerance, such as `tighten_wide_tolerances`, misses
+/// for that face because trim seam/singularity checks read the face tolerance).
 pub(crate) fn face_geometry_digest(b: &Brep, f: FaceId, salt: ContentId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0xF809);

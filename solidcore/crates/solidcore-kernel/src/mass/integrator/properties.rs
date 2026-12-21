@@ -2961,9 +2961,11 @@ fn face_mass_key(
     }
     let face_salt = crate::query::face::bounds_memo::geometry_salt(k)?;
     let fdigest = crate::query::face::bounds_memo::face_geometry_digest(b, f, face_salt)?;
+    let face_tol = crate::topology::face::p2::tolerance(b, f).ok()?;
     let mut d = crate::geom::content::Digest::new();
     d.tag(0xFA55);
     d.hashed(&fdigest);
+    d.f64(face_tol);
     d.bool(separating);
     d.usize(uses.len());
     for u in uses {
@@ -4675,9 +4677,11 @@ fn face_area_key(
     }
     let face_salt = crate::query::face::bounds_memo::geometry_salt(k)?;
     let fdigest = crate::query::face::bounds_memo::face_geometry_digest(b, f, face_salt)?;
+    let face_tol = crate::topology::face::p2::tolerance(b, f).ok()?;
     let mut d = crate::geom::content::Digest::new();
     d.tag(0xFA56);
     d.hashed(&fdigest);
+    d.f64(face_tol);
     d.f64(accuracy);
     d.f64(origin.x);
     d.f64(origin.y);
@@ -6297,16 +6301,11 @@ mod tests {
             assert_eq!(area_cached.to_bits(), area_uncached.to_bits());
             assert_eq!(area_cached.to_bits(), area_fresh.to_bits());
 
-            // Verify tolerance-only changes (as in `tighten_wide_tolerances`) still hit
-            // `FaceMassMemo` and match an uncached fresh kernel bit-for-bit.
+            // Verify edge/body tolerance-only changes (leaving face tolerances unchanged) still
+            // hit `FaceMassMemo` and match an uncached fresh kernel bit-for-bit.
             let mut b_tol = b.clone_standing_for_self().unwrap();
             let new_tol = b_tol.tolerance() * 0.5;
             b_tol.set_tolerance(new_tol);
-            for f in b_tol.face_list().to_vec() {
-                if let Ok(fr) = b_tol.face_mut(f) {
-                    fr.tolerance = new_tol;
-                }
-            }
             for e in b_tol.edge_list().to_vec() {
                 if let Ok(er) = b_tol.edge_mut(e) {
                     er.tolerance = new_tol;
@@ -6332,7 +6331,7 @@ mod tests {
                 .len();
             assert_eq!(
                 entries_after, entries_before,
-                "tolerance-only heal must hit FaceMassMemo"
+                "edge/body tolerance-only heal must hit FaceMassMemo"
             );
             let mut b_tol_fresh = b_tol.clone_standing_for_self().unwrap();
             let k3 = Kernel::default();
@@ -6343,5 +6342,187 @@ mod tests {
             assert_eq!(cached_tol.area.to_bits(), baseline.area.to_bits());
             assert_eq!(cached_tol.volume.to_bits(), baseline.volume.to_bits());
         }
+    }
+
+    /// `FaceMassMemo` keys must include the face tolerance: changing a face's tolerance can
+    /// change trim seam/singularity classification (`seam_periods` / `gap_is_singular`) and
+    /// therefore the integrated mass and area, so an entry cached at one face tolerance must
+    /// never be returned for another.
+    #[test]
+    fn face_mass_memo_distinguishes_face_tolerance() {
+        use crate::primitive::api_primitives as p;
+        use crate::topology::edgeuse::p1 as eu1;
+
+        let mut k = Kernel::default();
+        let store = no_attributes();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        let behavior = MassPropertyBehavior::default();
+
+        let mut cyl = p::create_cylinder(&mut k, Point3::ZERO, 0.5, 1.0).unwrap();
+        for f in cyl.face_list().to_vec() {
+            crate::topology::trimming_tools::create_uv_trim_curves(&k, &mut cyl, f).unwrap();
+        }
+        // Locate the cylindrical face (closed in U, period 360 degrees) and shift one non-last
+        // vertical seam UV trim curve by one U period onto the opposite seam side so
+        // `seam_wrap` / `gap_is_singular` depends on face tolerance (diameter = 1.0; singular
+        // when `2 * face_tol >= 1.0`, wrapped back otherwise).
+        let (cyl_face, u_period) = cyl
+            .face_list()
+            .iter()
+            .copied()
+            .find_map(|f| {
+                let s = cyl.face(f).ok()?.surface.as_ref()?;
+                let dom = s.natural_uv_domain_with_nurb(&k).ok()?;
+                let len = dom.x_length();
+                let closed = len.is_finite()
+                    && len > 0.0
+                    && s.is_closed(&k, &dom, SurfParamType::U, Some(1e-3), false)
+                        .ok()?
+                        .0;
+                closed.then_some((f, len))
+            })
+            .expect("cylinder must have a periodic lateral face");
+        let fu = crate::topology::face::p2::upward_faceuse(&cyl, cyl_face)
+            .unwrap()
+            .unwrap();
+        let lu = eu1::faceuse_loopuses(&cyl, fu, false, None).unwrap()[0];
+        let loop_eus = eu1::loopuse_edgeuses(&cyl, lu).unwrap();
+        assert!(loop_eus.len() >= 2);
+        let last_holder = eu1::uv_trim_curve(&cyl, *loop_eus.last().unwrap())
+            .unwrap()
+            .1;
+        let (holder, shift_u) = loop_eus[..loop_eus.len() - 1]
+            .iter()
+            .copied()
+            .find_map(|eu| {
+                let (trim, holder) = eu1::uv_trim_curve(&cyl, eu).unwrap();
+                let trim = trim?;
+                let holder = holder?;
+                if Some(holder) == last_holder {
+                    return None;
+                }
+                let ivl = trim.natural_interval();
+                let p0 = trim.evaluate_point(&k, ivl.min()).unwrap();
+                let p1 = trim.evaluate_point(&k, ivl.max()).unwrap();
+                if (p1.y - p0.y).abs() > 0.5 {
+                    // Shift inward across the domain onto the opposite seam wall so the
+                    // unwrapped wide-tolerance loop stays inside `[0, u_period]` and collapses
+                    // the lateral face, whereas the tight-tolerance loop wraps back cleanly.
+                    let shift_u = if p0.x < 0.5 * u_period {
+                        u_period
+                    } else {
+                        -u_period
+                    };
+                    Some((holder, shift_u))
+                } else {
+                    None
+                }
+            })
+            .expect("lateral face loop must have a non-last vertical seam trim");
+        let period_shift = Axis2Placement::new(
+            Point3::new(shift_u, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        {
+            let trim = cyl
+                .edgeuse_mut(holder)
+                .unwrap()
+                .uv_trim_curve
+                .as_mut()
+                .unwrap();
+            shifted(&k, trim, &period_shift).unwrap();
+        }
+
+        // Keep `bbox` and `origin` identical between the two runs so the only input that
+        // differs in `face_mass_key` and `face_area_key` is `cyl_face`'s tolerance.
+        let mut b_tight = cyl.clone_standing_for_self().unwrap();
+        b_tight.face_mut(cyl_face).unwrap().tolerance = 1e-6;
+        let bbox =
+            qbrep::calculate_bounding_box(&k, &mut b_tight, BoundingBoxOptions::default()).unwrap();
+        let tight_props = brep_properties_in_box(
+            &k,
+            &mut b_tight,
+            1e-6,
+            Point3::ZERO,
+            behavior,
+            &attrs,
+            &bbox,
+        )
+        .unwrap();
+        let tight_area =
+            brep_area_about(&k, &mut b_tight, 1e-6, AreaAbout::Point(Point3::ZERO)).unwrap();
+        let (entries_before, area_entries_before) = {
+            let memo = k.caches.typed_memos.get::<FaceMassMemo>();
+            let guard = memo.lock().unwrap();
+            (guard.entries.len(), guard.area_entries.len())
+        };
+
+        // Now raise ONLY `cyl_face`'s tolerance past half the diameter and recompute on the
+        // same kernel: it must miss the memo and match an uncached fresh kernel bit-for-bit.
+        let mut b_wide = cyl.clone_standing_for_self().unwrap();
+        b_wide.face_mut(cyl_face).unwrap().tolerance = 2.0;
+        let wide_props =
+            brep_properties_in_box(&k, &mut b_wide, 1e-6, Point3::ZERO, behavior, &attrs, &bbox)
+                .unwrap();
+        let wide_area =
+            brep_area_about(&k, &mut b_wide, 1e-6, AreaAbout::Point(Point3::ZERO)).unwrap();
+        let (entries_after, area_entries_after) = {
+            let memo = k.caches.typed_memos.get::<FaceMassMemo>();
+            let guard = memo.lock().unwrap();
+            (guard.entries.len(), guard.area_entries.len())
+        };
+        assert!(
+            entries_after > entries_before,
+            "changing face tolerance must miss FaceMassMemo::entries"
+        );
+        assert!(
+            area_entries_after > area_entries_before,
+            "changing face tolerance must miss FaceMassMemo::area_entries"
+        );
+
+        let k_fresh = Kernel::default();
+        let mut b_wide_fresh = b_wide.clone_standing_for_self().unwrap();
+        let fresh_wide_props = brep_properties_in_box(
+            &k_fresh,
+            &mut b_wide_fresh,
+            1e-6,
+            Point3::ZERO,
+            behavior,
+            &attrs,
+            &bbox,
+        )
+        .unwrap();
+        let fresh_wide_area = brep_area_about(
+            &k_fresh,
+            &mut b_wide_fresh,
+            1e-6,
+            AreaAbout::Point(Point3::ZERO),
+        )
+        .unwrap();
+        assert_eq!(
+            wide_props.volume.to_bits(),
+            fresh_wide_props.volume.to_bits()
+        );
+        assert_eq!(wide_props.area.to_bits(), fresh_wide_props.area.to_bits());
+        assert_eq!(wide_area.to_bits(), fresh_wide_area.to_bits());
+        assert_ne!(
+            wide_props.volume.to_bits(),
+            tight_props.volume.to_bits(),
+            "test fixture must distinguish tight and wide face tolerance volumes"
+        );
+        assert_ne!(
+            wide_props.area.to_bits(),
+            tight_props.area.to_bits(),
+            "test fixture must distinguish tight and wide face tolerance areas"
+        );
+        assert_ne!(
+            wide_area.to_bits(),
+            tight_area.to_bits(),
+            "test fixture must distinguish tight and wide face tolerance brep_area_about"
+        );
     }
 }
