@@ -44,14 +44,14 @@ pub fn cmax(a: f64, b: f64) -> f64 {
 /// (`|x| 2^-53`, or `2^-1075` below the normal range).
 #[inline]
 #[must_use]
-pub fn round_down(x: f64) -> f64 {
+pub const fn round_down(x: f64) -> f64 {
     x - widening(x)
 }
 
 /// `sm_Up`: moved up by twice the rounding error of an operation that gave `x`.
 #[inline]
 #[must_use]
-pub fn round_up(x: f64) -> f64 {
+pub const fn round_up(x: f64) -> f64 {
     x + widening(x)
 }
 
@@ -85,7 +85,7 @@ const PRODUCT_NORMAL_FLOOR: f64 = 1.5e-154;
 /// normal range, as the floating operations round it ([`widening_tiny`]). Every other `x`
 /// (0, a normal product, infinities, NaN) takes the expression itself.
 #[inline]
-fn widening(x: f64) -> f64 {
+const fn widening(x: f64) -> f64 {
     let a = x.abs();
     if a >= WIDEN_TINY {
         return a * WIDEN_REL + WIDEN_ABS;
@@ -118,7 +118,7 @@ const SPLITTER: f64 = 134_217_729.0;
 /// `x` as a high part of 26 bits and the rest, `x = hi + lo` exactly (Veltkamp), for `|x|`
 /// under `2^995`.
 #[inline]
-fn split(x: f64) -> (f64, f64) {
+const fn split(x: f64) -> (f64, f64) {
     let t = SPLITTER * x;
     let hi = t - (t - x);
     (hi, x - hi)
@@ -128,7 +128,7 @@ fn split(x: f64) -> (f64, f64) {
 /// for `|x|`, `|y|` under `2^995` with `|x y|` at least `2^-900`: every partial product is
 /// then 0 or at least about `2^-106 |x y|`, a normal number, so none is rounded.
 #[inline]
-fn two_product(x: f64, y: f64) -> (f64, f64) {
+const fn two_product(x: f64, y: f64) -> (f64, f64) {
     let p = x * y;
     let (xh, xl) = split(x);
     let (yh, yl) = split(y);
@@ -168,7 +168,7 @@ fn product(a: f64, b: f64) -> f64 {
 /// alike except where `p` is a half unit itself and the exact product lies off it, to the
 /// side `e` says.
 #[inline]
-fn grid_rounded(p: f64, e: f64) -> f64 {
+const fn grid_rounded(p: f64, e: f64) -> f64 {
     // 2^52: adding it rounds a number in [0, 2^52) to an integer, ties to even
     const INTEGER: f64 = 4_503_599_627_370_496.0;
     let n = (p + INTEGER) - INTEGER;
@@ -216,7 +216,7 @@ fn product_subnormal(a: f64, b: f64) -> Option<f64> {
 /// exact half-unit tie `(units - rounded).abs() == 0.5`.
 #[cold]
 #[inline(never)]
-fn widening_tiny(a: f64) -> f64 {
+const fn widening_tiny(a: f64) -> f64 {
     const INTEGER: f64 = 4_503_599_627_370_496.0;
     const WIDEN_ABS_SCALED: f64 = WIDEN_ABS * pow2(600);
     let sa = a * pow2(600);
@@ -234,7 +234,7 @@ fn widening_tiny(a: f64) -> f64 {
 
 #[cold]
 #[inline(never)]
-fn widening_tiny_tie(sa: f64, units: f64) -> f64 {
+const fn widening_tiny_tie(sa: f64, units: f64) -> f64 {
     let (_, e) = two_product(sa, WIDEN_REL);
     grid_rounded(units, e)
 }
@@ -272,7 +272,7 @@ impl Ivl {
     /// `sm_Checked`: `[a, b]` rounded outward, or the whole line if either is NaN.
     #[must_use]
     #[inline]
-    pub fn checked(a: f64, b: f64) -> Self {
+    pub const fn checked(a: f64, b: f64) -> Self {
         if a.is_nan() || b.is_nan() {
             Self::whole()
         } else {
@@ -1332,5 +1332,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn const_checked_matches_runtime_including_negative_and_nan() {
+        const POS: Ivl = Ivl::checked(1.0, 2.5);
+        const NEG: Ivl = Ivl::checked(-3.5, -1.25);
+        const TINY: Ivl = Ivl::checked(-1.0e-300, 2.0e-300);
+        const NAN_LO: Ivl = Ivl::checked(f64::NAN, 1.0);
+        const NAN_HI: Ivl = Ivl::checked(1.0, f64::NAN);
+
+        for (got, (a, b)) in [
+            (POS, (1.0, 2.5)),
+            (NEG, (-3.5, -1.25)),
+            (TINY, (-1.0e-300, 2.0e-300)),
+            (NAN_LO, (f64::NAN, 1.0)),
+            (NAN_HI, (1.0, f64::NAN)),
+        ] {
+            let rt = Ivl::checked(a, b);
+            assert_eq!(
+                [got.lo.to_bits(), got.hi.to_bits()],
+                [rt.lo.to_bits(), rt.hi.to_bits()],
+                "const vs runtime checked({a:?}, {b:?})"
+            );
+        }
+        const {
+            assert!(NEG.lo < -3.5 && NEG.hi > -1.25);
+        }
+        assert_eq!(NAN_LO, Ivl::whole());
+        assert_eq!(NAN_HI, Ivl::whole());
     }
 }
