@@ -2878,3 +2878,31 @@ fn among_workers_keeps_step_workers_out_of_kernel_beside_pool() {
     assert!(alone);
     assert!(!solidcore::works_alone(&k));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_cover_ends_rescans_panicked_worker_slice_matching_serial() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let items: Vec<(usize, f64)> = (0..32).map(|i| (i, (i + 1) as f64)).collect();
+    let panicked_once = AtomicBool::new(false);
+    let scan = |slice: &[(usize, f64)], out: &mut [f64]| {
+        if std::thread::current().name() == Some("step-cover-ends") && !panicked_once.swap(true, Ordering::AcqRel) {
+            panic!("simulated step-cover-ends worker panic");
+        }
+        for &(idx, val) in slice {
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = slot.max(val);
+            }
+        }
+    };
+
+    let mut serial = vec![0.0f64; items.len()];
+    scan(&items, &mut serial);
+
+    let got = scan_max_in_slices(&items, 4, items.len(), scan);
+    assert!(panicked_once.load(Ordering::Acquire), "expected at least one step-cover-ends worker to panic");
+    // Check both the first slice (calling thread) and all worker slices (including the panicked one).
+    assert_eq!(got[0], serial[0]);
+    assert_eq!(got, serial);
+}

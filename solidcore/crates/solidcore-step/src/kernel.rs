@@ -748,60 +748,12 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
     let fluxes: Option<Vec<f64>> = {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
             const MIN_FACES_PAR: usize = 64;
             let avail = std::thread::available_parallelism().map_or(1, usize::from);
             let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
             let workers = avail.min(env_cap).min(4);
             if plans.len() >= MIN_FACES_PAR && workers > 1 {
-                let n = plans.len();
-                let next = AtomicUsize::new(0);
-                let failed = AtomicBool::new(false);
-                let plans_ref: &[Plan<'_>] = &plans;
-                let run_worker = || -> Vec<(usize, Option<f64>)> {
-                    let mut local = Vec::new();
-                    loop {
-                        if failed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(plan) = plans_ref.get(idx) else {
-                            break;
-                        };
-                        let res = eval_plan(plan);
-                        if res.is_none() {
-                            failed.store(true, Ordering::Relaxed);
-                            local.push((idx, None));
-                            break;
-                        }
-                        local.push((idx, res));
-                    }
-                    local
-                };
-                let mut slots: Vec<Option<f64>> = vec![None; n];
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(workers.saturating_sub(1));
-                    for _ in 1..workers {
-                        if let Ok(h) = std::thread::Builder::new().name("step-flux".to_owned()).spawn_scoped(scope, run_worker) {
-                            handles.push(h);
-                        }
-                    }
-                    for (idx, val) in run_worker() {
-                        if let Some(slot) = slots.get_mut(idx) {
-                            *slot = val;
-                        }
-                    }
-                    for h in handles {
-                        if let Ok(chunk) = h.join() {
-                            for (idx, val) in chunk {
-                                if let Some(slot) = slots.get_mut(idx) {
-                                    *slot = val;
-                                }
-                            }
-                        }
-                    }
-                });
-                if failed.load(Ordering::Relaxed) { None } else { slots.into_iter().collect() }
+                eval_flux_plans_parallel(&plans, workers, eval_plan)
             } else {
                 plans.iter().map(eval_plan).collect()
             }
@@ -1034,4 +986,104 @@ pub(crate) fn recognise_revolved_bspline(mapped: &Surface) -> Result<Option<(Sur
         return Ok(None);
     };
     Ok(Some((rec, flip)))
+}
+
+/// Evaluates `plans` across up to `workers` `"step-flux"` threads. If any worker returns `None`,
+/// `failed` stops the rest and the function returns `None`. If a worker panics without setting
+/// `failed`, any empty slots it left are re-evaluated on the calling thread before collecting so
+/// the volume estimate is not silently dropped (and a repeating panic unwinds as serially).
+#[cfg(not(target_arch = "wasm32"))]
+fn eval_flux_plans_parallel<T: Sync>(plans: &[T], workers: usize, eval_plan: impl Fn(&T) -> Option<f64> + Sync) -> Option<Vec<f64>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let n = plans.len();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let eval_plan = &eval_plan;
+    let run_worker = || -> Vec<(usize, Option<f64>)> {
+        let mut local = Vec::new();
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(plan) = plans.get(idx) else {
+                break;
+            };
+            let res = eval_plan(plan);
+            if res.is_none() {
+                failed.store(true, Ordering::Relaxed);
+                local.push((idx, None));
+                break;
+            }
+            local.push((idx, res));
+        }
+        local
+    };
+    let mut slots: Vec<Option<f64>> = vec![None; n];
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 1..workers {
+            if let Ok(h) = std::thread::Builder::new().name("step-flux".to_owned()).spawn_scoped(scope, run_worker) {
+                handles.push(h);
+            }
+        }
+        for (idx, val) in run_worker() {
+            if let Some(slot) = slots.get_mut(idx) {
+                *slot = val;
+            }
+        }
+        for h in handles {
+            if let Ok(chunk) = h.join() {
+                for (idx, val) in chunk {
+                    if let Some(slot) = slots.get_mut(idx) {
+                        *slot = val;
+                    }
+                }
+            }
+        }
+    });
+    if failed.load(Ordering::Relaxed) {
+        None
+    } else {
+        for (plan, slot) in plans.iter().zip(slots.iter_mut()) {
+            if slot.is_none() {
+                *slot = eval_plan(plan);
+            }
+        }
+        slots.into_iter().collect()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::eval_flux_plans_parallel;
+
+    #[test]
+    fn step_flux_recovers_panicked_worker_slots_and_preserves_none_failure() {
+        let items: Vec<u32> = (1..=64).collect();
+        let panicked_once = AtomicBool::new(false);
+        let got = eval_flux_plans_parallel(&items, 4, |&x| {
+            if std::thread::current().name() == Some("step-flux") {
+                if !panicked_once.swap(true, Ordering::AcqRel) {
+                    panic!("simulated step-flux worker panic");
+                }
+            } else if x == 1 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !panicked_once.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            }
+            Some(f64::from(x))
+        });
+        assert!(panicked_once.load(Ordering::Acquire), "expected a step-flux worker to panic");
+        let expected: Vec<f64> = items.iter().map(|&x| f64::from(x)).collect();
+        assert_eq!(got, Some(expected));
+
+        // Returning None sets `failed` and still yields None.
+        let failed = eval_flux_plans_parallel(&items, 4, |&x| (x != 17).then_some(f64::from(x)));
+        assert_eq!(failed, None);
+    }
 }

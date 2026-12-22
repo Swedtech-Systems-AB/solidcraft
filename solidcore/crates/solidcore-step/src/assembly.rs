@@ -183,42 +183,7 @@ fn cover_use_ends_with_workers(brep: &mut Brep, stated: f64, #[cfg_attr(target_a
     #[cfg(not(target_arch = "wasm32"))]
     {
         if brep.faces.len() >= 16 && workers > 1 {
-            let chunk = brep.faces.len().div_ceil(workers);
-            let mut partials: Vec<Vec<f64>> = Vec::with_capacity(workers);
-            std::thread::scope(|scope| {
-                let mut chunks = brep.faces.chunks(chunk);
-                let first = chunks.next().unwrap_or(&[]);
-                let mut handles = Vec::new();
-                for slice in chunks {
-                    let h = std::thread::Builder::new()
-                        .name("step-cover-ends".to_owned())
-                        .stack_size(8 << 20)
-                        .spawn_scoped(scope, move || {
-                            solidcore::among_workers(|| {
-                                let mut local = vec![0.0f64; n_verts];
-                                scan_faces(slice, &mut local);
-                                local
-                            })
-                        })
-                        .ok();
-                    if let Some(h) = h {
-                        handles.push(h);
-                    } else {
-                        solidcore::among_workers(|| scan_faces(slice, &mut need));
-                    }
-                }
-                solidcore::among_workers(|| scan_faces(first, &mut need));
-                for h in handles {
-                    if let Ok(local) = h.join() {
-                        partials.push(local);
-                    }
-                }
-            });
-            for local in partials {
-                for (dst, src) in need.iter_mut().zip(local) {
-                    *dst = dst.max(src);
-                }
-            }
+            need = scan_max_in_slices(&brep.faces, workers, n_verts, scan_faces);
         } else {
             scan_faces(&brep.faces, &mut need);
         }
@@ -3477,6 +3442,7 @@ impl<'t> Assembly<'t> {
                 .filter_map(|_| std::thread::Builder::new().name("step-pcurves".to_owned()).stack_size(16 << 20).spawn_scoped(scope, run_worker).ok())
                 .collect();
             made.extend(run_worker());
+            // A panicked worker leaves its faces as None in specs, and take_in_order computes them via face_pcurves_with_patch_retry.
             made.extend(started.into_iter().filter_map(|h| h.join().ok()).flatten());
         });
         for (fi, spec) in made {
@@ -5377,6 +5343,58 @@ fn clamped_lines(degree: usize, knots: Vec<f64>, lines: Vec<Vec<[f64; 4]>>) -> R
 pub(crate) fn transposed(grid: &[Vec<[f64; 4]>]) -> Vec<Vec<[f64; 4]>> {
     let width = grid.first().map_or(0, Vec::len);
     (0..width).map(|j| grid.iter().filter_map(|r| r.get(j).copied()).collect()).collect()
+}
+
+/// Splits `items` across up to `workers` threads, accumulating element-wise maxima into a buffer
+/// of length `len`. Any slice whose worker fails to spawn or panics is rescanned on the calling
+/// thread inside [`solidcore::among_workers`] so no slice is dropped and a repeating panic unwinds
+/// as it would serially.
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_max_in_slices<T: Sync>(items: &[T], workers: usize, len: usize, scan: impl Fn(&[T], &mut [f64]) + Sync) -> Vec<f64> {
+    let mut need = vec![0.0f64; len];
+    let scan = &scan;
+    if items.is_empty() || workers <= 1 {
+        scan(items, &mut need);
+        return need;
+    }
+    let chunk = items.len().div_ceil(workers);
+    let mut partials: Vec<Vec<f64>> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut chunks = items.chunks(chunk);
+        let first = chunks.next().unwrap_or(&[]);
+        let mut handles = Vec::new();
+        for slice in chunks {
+            let h = std::thread::Builder::new()
+                .name("step-cover-ends".to_owned())
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, move || {
+                    solidcore::among_workers(|| {
+                        let mut local = vec![0.0f64; len];
+                        scan(slice, &mut local);
+                        local
+                    })
+                })
+                .ok();
+            if let Some(h) = h {
+                handles.push((slice, h));
+            } else {
+                solidcore::among_workers(|| scan(slice, &mut need));
+            }
+        }
+        solidcore::among_workers(|| scan(first, &mut need));
+        for (slice, h) in handles {
+            match h.join() {
+                Ok(local) => partials.push(local),
+                Err(_) => solidcore::among_workers(|| scan(slice, &mut need)),
+            }
+        }
+    });
+    for local in partials {
+        for (dst, src) in need.iter_mut().zip(local) {
+            *dst = dst.max(src);
+        }
+    }
+    need
 }
 
 #[cfg(test)]
