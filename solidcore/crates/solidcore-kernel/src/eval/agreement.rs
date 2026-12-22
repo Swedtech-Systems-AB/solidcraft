@@ -246,7 +246,7 @@ pub fn check(brep: &View<'_>) -> Result<()> {
         return walk(brep, &mut within);
     }
     let mut points: Vec<[crate::math::Vec3; 3]> = Vec::new();
-    in_rounds(
+    crate::beside::work_in_rounds(
         &kernel,
         brep.edges.len(),
         brep.edges.len() >= 64,
@@ -261,7 +261,7 @@ pub fn check(brep: &View<'_>) -> Result<()> {
         |p| points.push(p),
     )?;
     let points = &points;
-    in_rounds(
+    crate::beside::work_in_rounds(
         &kernel,
         brep.faces.len(),
         brep.faces.len() >= 16,
@@ -275,50 +275,6 @@ pub fn check(brep: &View<'_>) -> Result<()> {
         },
         |()| {},
     )
-}
-
-/// `work(kernel, i)` for each `i` in `0..n` in order, each answer handed to `keep`, up to the
-/// first mismatch, which is returned. With `beside`, a round of items at a time is worked out
-/// on threads beside each other ([`crate::beside::work_beside`]) and its answers taken in order
-/// before the next round starts, so past the first mismatch at most the rest of its round is
-/// worked out, as one after another none is; a round the threads decline is worked out here.
-fn in_rounds<T: Send>(
-    k: &crate::Kernel,
-    n: usize,
-    beside: bool,
-    work: impl Fn(&crate::Kernel, usize) -> Result<T> + Sync,
-    mut keep: impl FnMut(T),
-) -> Result<()> {
-    // (a few items for each thread: enough to keep them busy, few past a mismatch)
-    let round = if beside {
-        crate::beside::one_round().saturating_mul(4)
-    } else {
-        n
-    };
-    let mut start = 0;
-    while start < n {
-        let end = n.min(start.saturating_add(round.max(1)));
-        let done = if beside {
-            crate::beside::work_beside(k, end - start, |wk, j| work(wk, start + j))
-        } else {
-            None
-        };
-        match done {
-            Some(done) => {
-                for (answer, counted) in done {
-                    k.work_counters.add_counted(&counted);
-                    keep(answer?);
-                }
-            }
-            None => {
-                for i in start..end {
-                    keep(work(k, i)?);
-                }
-            }
-        }
-        start = end;
-    }
-    Ok(())
 }
 
 /// The largest distance [`check`] measures between two points of the record that should
@@ -652,7 +608,7 @@ mod tests {
                 let kernel = crate::Kernel::default();
                 let worked = AtomicUsize::new(0);
                 let mut kept = Vec::new();
-                let first = in_rounds(
+                let first = crate::beside::work_in_rounds(
                     &kernel,
                     n,
                     beside,
@@ -690,7 +646,14 @@ mod tests {
         for beside in [false, true] {
             let kernel = crate::Kernel::default();
             let mut kept = Vec::new();
-            in_rounds(&kernel, 1000, beside, |_, i| Ok(i), |i| kept.push(i)).unwrap();
+            crate::beside::work_in_rounds(
+                &kernel,
+                1000,
+                beside,
+                |_, i| Ok::<_, ()>(i),
+                |i| kept.push(i),
+            )
+            .unwrap();
             assert!(kept.iter().copied().eq(0..1000), "beside: {beside}");
         }
     }

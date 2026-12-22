@@ -1203,53 +1203,27 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
         }
         edge_geom.push((idx, e, old, needed));
     }
-    let mut gaps: Vec<Option<f64>> = vec![None; need_gap.len()];
-    if need_gap.len() >= 4 && !crate::beside::declines(k) {
-        let b_ref: &Brep = b;
-        if let Some(made) = crate::beside::work_beside(k, need_gap.len(), |wk, idx| {
+    let mut gaps: Vec<Option<f64>> = Vec::new();
+    let b_ref: &Brep = b;
+    crate::beside::work_in_rounds(
+        k,
+        need_gap.len(),
+        need_gap.len() >= 4,
+        |wk, idx| {
+            wk.check_cancelled(OP)?;
             let Some(&(_, e, old, needed)) = need_gap.get(idx) else {
-                return Ok((idx, None));
+                return Ok(None);
             };
-            let g = super::heal_data::p2::certified_edge_face_gap_capped(
+            super::heal_data::p2::certified_edge_face_gap_capped(
                 wk,
                 b_ref,
                 e,
                 old / 100.0,
                 Some(needed),
-            )?;
-            Ok((idx, g))
-        }) {
-            for (res, counted) in made {
-                k.work_counters.add_counted(&counted);
-                let (idx, g) = res?;
-                if let Some(slot) = gaps.get_mut(idx) {
-                    *slot = g;
-                }
-            }
-        } else {
-            for (slot, &(_, e, old, needed)) in gaps.iter_mut().zip(&need_gap) {
-                k.check_cancelled(OP)?;
-                *slot = super::heal_data::p2::certified_edge_face_gap_capped(
-                    k,
-                    b,
-                    e,
-                    old / 100.0,
-                    Some(needed),
-                )?;
-            }
-        }
-    } else {
-        for (slot, &(_, e, old, needed)) in gaps.iter_mut().zip(&need_gap) {
-            k.check_cancelled(OP)?;
-            *slot = super::heal_data::p2::certified_edge_face_gap_capped(
-                k,
-                b,
-                e,
-                old / 100.0,
-                Some(needed),
-            )?;
-        }
-    }
+            )
+        },
+        |g| gaps.push(g),
+    )?;
     let mut gap_by_pos: Vec<Option<f64>> = vec![None; edge_geom.len()];
     for (&(pos, _, _, _), &g) in need_gap.iter().zip(&gaps) {
         if let Some(slot) = gap_by_pos.get_mut(pos) {

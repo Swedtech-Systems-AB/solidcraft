@@ -165,6 +165,11 @@ impl CurveCuspHealed {
 /// # Errors
 /// Cancellation and arena/geometry evaluation failures.
 pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
+    enum ScanStop {
+        Found,
+        Err(crate::SolidError),
+    }
+
     let edges = p1::edges(b, None)?;
     let bspline_edges: Vec<EdgeId> = edges
         .into_iter()
@@ -175,78 +180,41 @@ pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
                 .is_some_and(|c| matches!(c.kind(), CurveKind::BSpline(bs) if bs.dim() == 3))
         })
         .collect();
-    if bspline_edges.len() >= 4 && !crate::beside::declines(k) {
-        if let Some(results) = crate::beside::work_beside(k, bspline_edges.len(), |wk, idx| {
-            let Some(&e) = bspline_edges.get(idx) else {
-                return Ok(false);
-            };
-            let Some(orig_curve) = b.edge(e)?.curve.as_ref() else {
-                return Ok(false);
-            };
-            let CurveKind::BSpline(orig_bs) = orig_curve.kind() else {
-                return Ok(false);
-            };
-            let ends = edge_ends(wk, b, e)?;
-            let (ok, list) = check_bspline(
-                wk,
-                orig_bs,
-                ObjectKey(u64::from(e.index())),
-                None,
-                Some(&ends),
-            )?;
-            Ok(!ok && !failing_params_for_test(&list, 14).is_empty())
-        }) {
-            // In edge order, as the serial scan: the first cusp or error decides, and the work
-            // of the edges after it is not counted.
-            for (res, counted) in results {
-                k.work_counters.add_counted(&counted);
-                if res? {
-                    return Ok(true);
-                }
-            }
-        } else {
-            for e in bspline_edges {
-                k.check_cancelled(OP)?;
-                let Some(orig_curve) = b.edge(e)?.curve.as_ref() else {
-                    continue;
-                };
-                let CurveKind::BSpline(orig_bs) = orig_curve.kind() else {
-                    continue;
-                };
-                let ends = edge_ends(k, b, e)?;
-                let (ok, list) = check_bspline(
-                    k,
-                    orig_bs,
-                    ObjectKey(u64::from(e.index())),
-                    None,
-                    Some(&ends),
-                )?;
-                if !ok && !failing_params_for_test(&list, 14).is_empty() {
-                    return Ok(true);
-                }
-            }
+    let check_edge = |wk: &Kernel, e: EdgeId| -> std::result::Result<(), ScanStop> {
+        wk.check_cancelled(OP).map_err(ScanStop::Err)?;
+        let Some(orig_curve) = b.edge(e).map_err(ScanStop::Err)?.curve.as_ref() else {
+            return Ok(());
+        };
+        let CurveKind::BSpline(orig_bs) = orig_curve.kind() else {
+            return Ok(());
+        };
+        let ends = edge_ends(wk, b, e).map_err(ScanStop::Err)?;
+        let (ok, list) = check_bspline(
+            wk,
+            orig_bs,
+            ObjectKey(u64::from(e.index())),
+            None,
+            Some(&ends),
+        )
+        .map_err(ScanStop::Err)?;
+        if !ok && !failing_params_for_test(&list, 14).is_empty() {
+            return Err(ScanStop::Found);
         }
-    } else {
-        for e in bspline_edges {
-            k.check_cancelled(OP)?;
-            let Some(orig_curve) = b.edge(e)?.curve.as_ref() else {
-                continue;
-            };
-            let CurveKind::BSpline(orig_bs) = orig_curve.kind() else {
-                continue;
-            };
-            let ends = edge_ends(k, b, e)?;
-            let (ok, list) = check_bspline(
-                k,
-                orig_bs,
-                ObjectKey(u64::from(e.index())),
-                None,
-                Some(&ends),
-            )?;
-            if !ok && !failing_params_for_test(&list, 14).is_empty() {
-                return Ok(true);
-            }
-        }
+        Ok(())
+    };
+    match crate::beside::work_in_rounds(
+        k,
+        bspline_edges.len(),
+        bspline_edges.len() >= 4,
+        |wk, idx| match bspline_edges.get(idx) {
+            Some(&e) => check_edge(wk, e),
+            None => Ok(()),
+        },
+        |()| {},
+    ) {
+        Ok(()) => {}
+        Err(ScanStop::Found) => return Ok(true),
+        Err(ScanStop::Err(err)) => return Err(err),
     }
 
     let faces = p1::faces(b, None)?;
@@ -304,30 +272,26 @@ pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
         )?;
         Ok(!ok && !failing_params_for_test(&list, 13).is_empty())
     };
-    if trim_work.len() >= 4 && !crate::beside::declines(k) {
-        if let Some(results) = crate::beside::work_beside(k, trim_work.len(), |wk, idx| {
+    match crate::beside::work_in_rounds(
+        k,
+        trim_work.len(),
+        trim_work.len() >= 4,
+        |wk, idx| {
+            wk.check_cancelled(OP).map_err(ScanStop::Err)?;
             let Some(&(f, holder, e)) = trim_work.get(idx) else {
-                return Ok(false);
+                return Ok(());
             };
-            check_trim(wk, f, holder, e)
-        }) {
-            // In trim order, as the serial scan below.
-            for (res, counted) in results {
-                k.work_counters.add_counted(&counted);
-                if res? {
-                    return Ok(true);
-                }
+            if check_trim(wk, f, holder, e).map_err(ScanStop::Err)? {
+                return Err(ScanStop::Found);
             }
-            return Ok(false);
-        }
+            Ok(())
+        },
+        |()| {},
+    ) {
+        Ok(()) => Ok(false),
+        Err(ScanStop::Found) => Ok(true),
+        Err(ScanStop::Err(err)) => Err(err),
     }
-    for (f, holder, e) in trim_work {
-        k.check_cancelled(OP)?;
-        if check_trim(k, f, holder, e)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Heals `SmBSplineCurve::Test #14` (3D edge curves) and `SmBSplineCurve::Test #13` (2D UV trim

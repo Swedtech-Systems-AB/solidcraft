@@ -207,6 +207,52 @@ pub(crate) fn work_beside<T: Send>(
     share(k, n, &work, false)
 }
 
+/// `work(kernel, i)` for each `i` in `0..n` in order, handing each `Ok` answer to `keep` up to
+/// the first `Err`, which is returned. When `beside` is true and [`declines`] is false, items
+/// are prepared in bounded rounds of `one_round().saturating_mul(4)` via [`work_beside`],
+/// adding each taken item's work counts (`k.work_counters.add_counted`) in item order up to and
+/// including the first error, so past an early failure at most the rest of its round is worked
+/// out; a round the workers decline runs serially on this thread.
+pub(crate) fn work_in_rounds<T: Send, E: Send>(
+    k: &Kernel,
+    n: usize,
+    beside: bool,
+    work: impl Fn(&Kernel, usize) -> Result<T, E> + Sync,
+    mut keep: impl FnMut(T),
+) -> Result<(), E> {
+    let parallel = beside && !declines(k);
+    // (a few items for each thread: enough to keep them busy, few past an early error)
+    let round = if parallel {
+        one_round().saturating_mul(4)
+    } else {
+        n
+    };
+    let mut start = 0;
+    while start < n {
+        let end = n.min(start.saturating_add(round.max(1)));
+        let done = if parallel {
+            work_beside(k, end - start, |wk, j| work(wk, start + j))
+        } else {
+            None
+        };
+        match done {
+            Some(done) => {
+                for (answer, counted) in done {
+                    k.work_counters.add_counted(&counted);
+                    keep(answer?);
+                }
+            }
+            None => {
+                for i in start..end {
+                    keep(work(k, i)?);
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 /// [`work_beside`] whose items may share items of their own over the kept pool once more
 /// ([`work_beside_within`]: a body's faces, each with its trim pieces), taken by the workers
 /// that have no item of this call left. Answers and counts as [`work_beside`]'s.
@@ -652,5 +698,83 @@ mod tests {
             .iter()
             .all(|((declined, serial), _)| *declined && *serial));
         assert!(!declines(&k));
+    }
+
+    #[test]
+    fn work_in_rounds_bounds_speculative_work_and_counts_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let round = one_round().saturating_mul(4);
+        let total = round * 4;
+        let parallel_expected = solidcore_par::threads() >= 2;
+        let (k, kept, prepared) = loop {
+            let k = Kernel::default();
+            if parallel_expected {
+                assert!(!declines(&k));
+            }
+            let ran = AtomicUsize::new(0);
+            let mut kept = Vec::new();
+            let err = work_in_rounds(
+                &k,
+                total,
+                true,
+                |wk, idx| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    wk.work_counters.add_mass_iso_evaluation();
+                    if idx == 1 {
+                        return Err("first error");
+                    }
+                    if idx == 5 {
+                        return Err("later error");
+                    }
+                    Ok(idx)
+                },
+                |v| kept.push(v),
+            )
+            .unwrap_err();
+            assert_eq!(err, "first error");
+            let prepared = ran.load(Ordering::Relaxed);
+            // Wait while another test in the same process holds `POOL_BUSY` (as
+            // `beside_when_free` does), so we exercise the parallel round path when >= 2
+            // threads are available.
+            if parallel_expected && prepared <= 2 {
+                std::thread::yield_now();
+                continue;
+            }
+            break (k, kept, prepared);
+        };
+        assert_eq!(kept, [0]);
+        assert!(
+            prepared <= round,
+            "must stop after at most one round ({round}), prepared {prepared} of {total}"
+        );
+        if parallel_expected {
+            assert_eq!(
+                prepared, round,
+                "parallel round must prepare exactly round 0 ({round}) items before stopping"
+            );
+        }
+        // Only items 0 and 1 (up to and including the first error) are charged to `k`.
+        let k_serial = Kernel::default();
+        let mut kept_serial = Vec::new();
+        let err_serial = work_in_rounds(
+            &k_serial,
+            total,
+            false,
+            |wk, idx| {
+                wk.work_counters.add_mass_iso_evaluation();
+                if idx == 1 {
+                    return Err("first error");
+                }
+                Ok(idx)
+            },
+            |v| kept_serial.push(v),
+        )
+        .unwrap_err();
+        assert_eq!(err_serial, "first error");
+        assert_eq!(kept_serial, [0]);
+        assert_eq!(
+            format!("{:?}", k.work_counters),
+            format!("{:?}", k_serial.work_counters)
+        );
     }
 }
