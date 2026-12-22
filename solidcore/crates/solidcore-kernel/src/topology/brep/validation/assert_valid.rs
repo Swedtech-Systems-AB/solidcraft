@@ -2470,31 +2470,78 @@ mod tests {
         assert!(b.vertex_list().len() >= 16);
         assert!(b.face_list().len() >= 16);
 
-        let mut k_par = Kernel::default();
-        let mut b_par = b.clone_standing_for_self().unwrap();
-        let par = check_brep_scoped(
-            &mut k_par,
-            &mut b_par,
-            CheckLevel::Level2,
-            ValidityScope::Body,
-        )
-        .unwrap();
+        let compare = |body: &Brep, expect_defects: bool| {
+            let mut k_par = Kernel::default();
+            if solidcore_par::threads() >= 2 {
+                assert!(
+                    !crate::beside::declines(&k_par),
+                    "parallel side must not decline workers when >= 2 threads are available"
+                );
+            }
+            let mut b_par = body.clone_standing_for_self().unwrap();
+            let par = check_brep_scoped(
+                &mut k_par,
+                &mut b_par,
+                CheckLevel::Level2,
+                ValidityScope::Body,
+            )
+            .unwrap();
 
-        let mut k_ser = Kernel {
-            memoize_curve_caches: false,
-            ..Default::default()
+            // A poll-counting cancel token forces `beside::declines` and `declines_within`
+            // to return true, so face, loop, edge, and vertex checks all run serially.
+            let mut k_ser = Kernel {
+                memoize_curve_caches: false,
+                cancel: Some(crate::kernel::CancelToken::after_polls(u64::MAX)),
+                ..Default::default()
+            };
+            let mut b_ser = body.clone_standing_for_self().unwrap();
+            let ser = check_brep_scoped(
+                &mut k_ser,
+                &mut b_ser,
+                CheckLevel::Level2,
+                ValidityScope::Body,
+            )
+            .unwrap();
+
+            assert_eq!(par.pointers.is_passed(), ser.pointers.is_passed());
+            assert_eq!(par.pointer_reports.len(), ser.pointer_reports.len());
+            for (a, c) in par
+                .pointer_reports
+                .reports()
+                .iter()
+                .zip(ser.pointer_reports.reports())
+            {
+                assert_eq!(format!("{a:?}"), format!("{c:?}"));
+            }
+            assert_eq!(par.assert_valid, ser.assert_valid);
+            assert_eq!(par.reports.len(), ser.reports.len());
+            for (a, c) in par.reports.reports().iter().zip(ser.reports.reports()) {
+                assert_eq!(format!("{a:?}"), format!("{c:?}"));
+            }
+            if expect_defects {
+                assert!(
+                    par.assert_valid == Some(false) && !par.reports.is_empty(),
+                    "defective fixture must emit assert_valid reports: pointers={:?}, assert_valid={:?}, pointer_reports={}, reports={}",
+                    par.pointers,
+                    par.assert_valid,
+                    par.pointer_reports.len(),
+                    par.reports.len(),
+                );
+            }
         };
-        let mut b_ser = b.clone_standing_for_self().unwrap();
-        let ser = check_brep_scoped(
-            &mut k_ser,
-            &mut b_ser,
-            CheckLevel::Level2,
-            ValidityScope::Body,
-        )
-        .unwrap();
 
-        assert_eq!(par.pointers.is_passed(), ser.pointers.is_passed());
-        assert_eq!(par.assert_valid, ser.assert_valid);
-        assert_eq!(par.reports.len(), ser.reports.len());
+        compare(&b, false);
+
+        // Also compare on a defective 3-box body so full defect reports match in order.
+        let mut b_bad = b.clone_standing_for_self().unwrap();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k_build, &mut b_bad).unwrap();
+        let bad_vertex = b_bad.vertex_list()[0];
+        let body_tol = b_bad.tolerance();
+        for e in crate::topology::vertex::edges(&b_bad, bad_vertex, None).unwrap() {
+            b_bad.edge_mut(e).unwrap().tolerance = body_tol * 500.0;
+        }
+        b_bad.vertex_mut(bad_vertex).unwrap().point.x += body_tol * 50.0;
+        b_bad.set_validate_only(true);
+        compare(&b_bad, true);
     }
 }

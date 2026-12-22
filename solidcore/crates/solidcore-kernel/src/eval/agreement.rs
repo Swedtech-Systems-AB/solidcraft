@@ -246,7 +246,7 @@ pub fn check(brep: &View<'_>) -> Result<()> {
         return walk(brep, &mut within);
     }
     let mut points: Vec<[crate::math::Vec3; 3]> = Vec::new();
-    in_rounds(
+    crate::beside::work_in_rounds(
         &kernel,
         brep.edges.len(),
         brep.edges.len() >= 64,
@@ -261,7 +261,7 @@ pub fn check(brep: &View<'_>) -> Result<()> {
         |p| points.push(p),
     )?;
     let points = &points;
-    in_rounds(
+    crate::beside::work_in_rounds(
         &kernel,
         brep.faces.len(),
         brep.faces.len() >= 16,
@@ -275,49 +275,6 @@ pub fn check(brep: &View<'_>) -> Result<()> {
         },
         |()| {},
     )
-}
-
-/// `work(kernel, i)` for each `i` in `0..n` in order, each answer handed to `keep`, up to the
-/// first mismatch, which is returned. With `beside`, a round of items at a time is worked out
-/// on threads beside each other ([`crate::beside::work_beside`]) and its answers taken in order
-/// before the next round starts, so past the first mismatch at most the rest of its round is
-/// worked out, as one after another none is; a round the threads decline is worked out here.
-fn in_rounds<T: Send>(
-    k: &crate::Kernel,
-    n: usize,
-    beside: bool,
-    work: impl Fn(&crate::Kernel, usize) -> Result<T> + Sync,
-    mut keep: impl FnMut(T),
-) -> Result<()> {
-    // (a few items for each thread: enough to keep them busy, few past a mismatch)
-    let round = if beside {
-        crate::beside::one_round().saturating_mul(4)
-    } else {
-        n
-    };
-    let mut start = 0;
-    while start < n {
-        let end = n.min(start.saturating_add(round.max(1)));
-        let done = if beside {
-            crate::beside::work_beside(k, end - start, |wk, j| work(wk, start + j))
-        } else {
-            None
-        };
-        match done {
-            Some(done) => {
-                for (answer, _) in done {
-                    keep(answer?);
-                }
-            }
-            None => {
-                for i in start..end {
-                    keep(work(k, i)?);
-                }
-            }
-        }
-        start = end;
-    }
-    Ok(())
 }
 
 /// The largest distance [`check`] measures between two points of the record that should
@@ -643,29 +600,43 @@ mod tests {
     /// the answers kept before it are those of the items in order, as one after another.
     #[test]
     fn a_mismatch_ends_its_stage_within_one_round() {
-        let kernel = crate::Kernel::default();
         let n = 10_000;
+        let round = crate::beside::one_round() * 4;
+        let parallel_expected = solidcore_par::threads() >= 2;
         for beside in [false, true] {
-            let worked = AtomicUsize::new(0);
-            let mut kept = Vec::new();
-            let first = in_rounds(
-                &kernel,
-                n,
-                beside,
-                |_, i| {
-                    worked.fetch_add(1, Ordering::Relaxed);
-                    if i == 3 || i == 7 {
-                        Err(off(i))
-                    } else {
-                        Ok(i)
-                    }
-                },
-                |i| kept.push(i),
-            );
+            let (kernel, worked, kept, first) = loop {
+                let kernel = crate::Kernel::default();
+                let worked = AtomicUsize::new(0);
+                let mut kept = Vec::new();
+                let first = crate::beside::work_in_rounds(
+                    &kernel,
+                    n,
+                    beside,
+                    |wk, i| {
+                        wk.work_counters.add_mass_iso_evaluation();
+                        worked.fetch_add(1, Ordering::Relaxed);
+                        if i == 3 || i == 7 {
+                            Err(off(i))
+                        } else {
+                            Ok(i)
+                        }
+                    },
+                    |i| kept.push(i),
+                );
+                let worked = worked.load(Ordering::Relaxed);
+                if beside && parallel_expected && worked <= 4 {
+                    std::thread::yield_now();
+                    continue;
+                }
+                break (kernel, worked, kept, first);
+            };
             assert_eq!(first, Err(off(3)), "beside: {beside}");
             assert_eq!(kept, [0, 1, 2], "beside: {beside}");
-            let round = crate::beside::one_round() * 4;
-            let worked = worked.load(Ordering::Relaxed);
+            assert_eq!(
+                kernel.work_counters.mass_iso_evaluations(),
+                4,
+                "beside: {beside}: only items 0..=3 should be charged"
+            );
             assert!(
                 worked <= round.max(4),
                 "beside: {beside}: {worked} items worked out for a mismatch at the 4th"
@@ -673,8 +644,16 @@ mod tests {
         }
         // Without a mismatch every item is kept, in order.
         for beside in [false, true] {
+            let kernel = crate::Kernel::default();
             let mut kept = Vec::new();
-            in_rounds(&kernel, 1000, beside, |_, i| Ok(i), |i| kept.push(i)).unwrap();
+            crate::beside::work_in_rounds(
+                &kernel,
+                1000,
+                beside,
+                |_, i| Ok::<_, ()>(i),
+                |i| kept.push(i),
+            )
+            .unwrap();
             assert!(kept.iter().copied().eq(0..1000), "beside: {beside}");
         }
     }

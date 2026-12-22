@@ -216,21 +216,32 @@ fn linear_preimage(
     (lo <= hi).then_some([lo, hi])
 }
 
+/// Precomputed outward-rounded enclosures of `1 / j!` for `0 <= j < 17`, bit-identical to
+/// evaluating `Ivl::from(1.0) / f` with `f = 1 * 2 * ... * j` in `Ivl` arithmetic.
+const INVERSE_FACTORIALS: [Ivl; 17] = {
+    let mut table = [Ivl::new(1.0, 1.0); 17];
+    let mut f = Ivl::new(1.0, 1.0);
+    let mut j = 0_usize;
+    let mut jf = 0.0_f64;
+    while j < 17 {
+        if j >= 2 {
+            f = Ivl::checked(f.lo * jf, f.hi * jf);
+        }
+        // Matches `Ivl::from(1.0) / f` = `Ivl::from(1.0) * Ivl::checked(1.0 / f.hi, 1.0 / f.lo)`.
+        let recip = Ivl::checked(1.0 / f.hi, 1.0 / f.lo);
+        #[allow(clippy::indexing_slicing)] // compile-time const loop with `j < 17`
+        {
+            table[j] = Ivl::checked(recip.lo, recip.hi);
+        }
+        j += 1;
+        jf += 1.0;
+    }
+    table
+};
+
 /// `1 / j!` enclosed.
 pub(super) fn inverse_factorial(j: usize) -> Ivl {
-    static TABLE: std::sync::OnceLock<[Ivl; 17]> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut arr = [Ivl::from(1.0); 17];
-        let mut f = Ivl::from(1.0);
-        for (k, slot) in arr.iter_mut().enumerate() {
-            if k >= 2 {
-                f = f * Ivl::from(k as f64);
-            }
-            *slot = Ivl::from(1.0) / f;
-        }
-        arr
-    });
-    if let Some(&val) = table.get(j) {
+    if let Some(&val) = INVERSE_FACTORIALS.get(j) {
         return val;
     }
     let mut f = Ivl::from(1.0);
@@ -1413,6 +1424,28 @@ mod tests {
             assert!(
                 matches!(&stopped, Err(e) if e.is_cancelled()),
                 "{range:?} {stopped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_factorial_const_table_is_bit_identical_to_ivl_loop() {
+        let mut f = Ivl::from(1.0);
+        for j in 0..17 {
+            if j >= 2 {
+                f = f * Ivl::from(j as f64);
+            }
+            let expected = Ivl::from(1.0) / f;
+            let got = inverse_factorial(j);
+            assert_eq!(
+                got.lo.to_bits(),
+                expected.lo.to_bits(),
+                "lo mismatch at j={j}"
+            );
+            assert_eq!(
+                got.hi.to_bits(),
+                expected.hi.to_bits(),
+                "hi mismatch at j={j}"
             );
         }
     }

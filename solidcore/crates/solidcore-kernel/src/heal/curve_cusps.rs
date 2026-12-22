@@ -33,6 +33,12 @@
 //!    - `trim_same_parameter_gap_bound_within` certifies `max |C(t) - S(W(t))| <= allowed_gap`
 //!      (never exceeding `edge.tolerance`, or the original certified gap if already larger).
 //! 4. Install the replacement trim with `max_dist_to_surface = 0.0` so no tolerance grows.
+//!
+//! ## A split where the construction gives the parameter
+//! [`split_sharp_edge_at`] is the exact edge split above for one edge at a parameter its
+//! construction names (the end of a knee known in closed form), where the search of
+//! `split_sharp_ends` would cut elsewhere or find no piece: made only where the edge or a trim
+//! fails its test, and kept under the same certificate.
 
 use std::collections::BTreeSet;
 
@@ -159,6 +165,11 @@ impl CurveCuspHealed {
 /// # Errors
 /// Cancellation and arena/geometry evaluation failures.
 pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
+    enum ScanStop {
+        Found,
+        Err(crate::SolidError),
+    }
+
     let edges = p1::edges(b, None)?;
     let bspline_edges: Vec<EdgeId> = edges
         .into_iter()
@@ -169,78 +180,41 @@ pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
                 .is_some_and(|c| matches!(c.kind(), CurveKind::BSpline(bs) if bs.dim() == 3))
         })
         .collect();
-    if bspline_edges.len() >= 4 && !crate::beside::declines(k) {
-        if let Some(results) = crate::beside::work_beside(k, bspline_edges.len(), |wk, idx| {
-            let Some(&e) = bspline_edges.get(idx) else {
-                return Ok(false);
-            };
-            let Some(orig_curve) = b.edge(e)?.curve.as_ref() else {
-                return Ok(false);
-            };
-            let CurveKind::BSpline(orig_bs) = orig_curve.kind() else {
-                return Ok(false);
-            };
-            let ends = edge_ends(wk, b, e)?;
-            let (ok, list) = check_bspline(
-                wk,
-                orig_bs,
-                ObjectKey(u64::from(e.index())),
-                None,
-                Some(&ends),
-            )?;
-            Ok(!ok && !failing_params_for_test(&list, 14).is_empty())
-        }) {
-            // In edge order, as the serial scan: the first cusp or error decides, and the work
-            // of the edges after it is not counted.
-            for (res, counted) in results {
-                k.work_counters.add_counted(&counted);
-                if res? {
-                    return Ok(true);
-                }
-            }
-        } else {
-            for e in bspline_edges {
-                k.check_cancelled(OP)?;
-                let Some(orig_curve) = b.edge(e)?.curve.as_ref() else {
-                    continue;
-                };
-                let CurveKind::BSpline(orig_bs) = orig_curve.kind() else {
-                    continue;
-                };
-                let ends = edge_ends(k, b, e)?;
-                let (ok, list) = check_bspline(
-                    k,
-                    orig_bs,
-                    ObjectKey(u64::from(e.index())),
-                    None,
-                    Some(&ends),
-                )?;
-                if !ok && !failing_params_for_test(&list, 14).is_empty() {
-                    return Ok(true);
-                }
-            }
+    let check_edge = |wk: &Kernel, e: EdgeId| -> std::result::Result<(), ScanStop> {
+        wk.check_cancelled(OP).map_err(ScanStop::Err)?;
+        let Some(orig_curve) = b.edge(e).map_err(ScanStop::Err)?.curve.as_ref() else {
+            return Ok(());
+        };
+        let CurveKind::BSpline(orig_bs) = orig_curve.kind() else {
+            return Ok(());
+        };
+        let ends = edge_ends(wk, b, e).map_err(ScanStop::Err)?;
+        let (ok, list) = check_bspline(
+            wk,
+            orig_bs,
+            ObjectKey(u64::from(e.index())),
+            None,
+            Some(&ends),
+        )
+        .map_err(ScanStop::Err)?;
+        if !ok && !failing_params_for_test(&list, 14).is_empty() {
+            return Err(ScanStop::Found);
         }
-    } else {
-        for e in bspline_edges {
-            k.check_cancelled(OP)?;
-            let Some(orig_curve) = b.edge(e)?.curve.as_ref() else {
-                continue;
-            };
-            let CurveKind::BSpline(orig_bs) = orig_curve.kind() else {
-                continue;
-            };
-            let ends = edge_ends(k, b, e)?;
-            let (ok, list) = check_bspline(
-                k,
-                orig_bs,
-                ObjectKey(u64::from(e.index())),
-                None,
-                Some(&ends),
-            )?;
-            if !ok && !failing_params_for_test(&list, 14).is_empty() {
-                return Ok(true);
-            }
-        }
+        Ok(())
+    };
+    match crate::beside::work_in_rounds(
+        k,
+        bspline_edges.len(),
+        bspline_edges.len() >= 4,
+        |wk, idx| match bspline_edges.get(idx) {
+            Some(&e) => check_edge(wk, e),
+            None => Ok(()),
+        },
+        |()| {},
+    ) {
+        Ok(()) => {}
+        Err(ScanStop::Found) => return Ok(true),
+        Err(ScanStop::Err(err)) => return Err(err),
     }
 
     let faces = p1::faces(b, None)?;
@@ -298,30 +272,26 @@ pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
         )?;
         Ok(!ok && !failing_params_for_test(&list, 13).is_empty())
     };
-    if trim_work.len() >= 4 && !crate::beside::declines(k) {
-        if let Some(results) = crate::beside::work_beside(k, trim_work.len(), |wk, idx| {
+    match crate::beside::work_in_rounds(
+        k,
+        trim_work.len(),
+        trim_work.len() >= 4,
+        |wk, idx| {
+            wk.check_cancelled(OP).map_err(ScanStop::Err)?;
             let Some(&(f, holder, e)) = trim_work.get(idx) else {
-                return Ok(false);
+                return Ok(());
             };
-            check_trim(wk, f, holder, e)
-        }) {
-            // In trim order, as the serial scan below.
-            for (res, counted) in results {
-                k.work_counters.add_counted(&counted);
-                if res? {
-                    return Ok(true);
-                }
+            if check_trim(wk, f, holder, e).map_err(ScanStop::Err)? {
+                return Err(ScanStop::Found);
             }
-            return Ok(false);
-        }
+            Ok(())
+        },
+        |()| {},
+    ) {
+        Ok(()) => Ok(false),
+        Err(ScanStop::Found) => Ok(true),
+        Err(ScanStop::Err(err)) => Err(err),
     }
-    for (f, holder, e) in trim_work {
-        k.check_cancelled(OP)?;
-        if check_trim(k, f, holder, e)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Heals `SmBSplineCurve::Test #14` (3D edge curves) and `SmBSplineCurve::Test #13` (2D UV trim
@@ -338,6 +308,103 @@ pub fn heal_curve_cusps(
     heal_3d_edge_cusps(k, b, env, &mut out)?;
     heal_2d_uv_trim_cusps(k, b, env, &mut out)?;
     Ok(out)
+}
+
+/// What [`split_sharp_edge_at`] did with its edge.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SharpEdgeSplit {
+    /// The edge's 3D curve and its UV trims pass `SmBSplineCurve::Test #14` and `Test #13`:
+    /// the edge is left as it is.
+    NotSharp,
+    /// The edge was split at the parameter, and every piece passes.
+    Split(SplitCuspEdge),
+    /// The edge fails a test and the split at the parameter is not certified (a piece still
+    /// fails, is shorter than its tolerance, or its new vertex lies off a face): the edge is
+    /// left as it is.
+    NotCertified,
+}
+
+/// Splits `e` at `param` where its 3D curve (`SmBSplineCurve::Test #14`) or one of its UV
+/// trims (`Test #13`) turns too sharply for the check and the caller knows where the turn
+/// ends: the exact edge split of [`heal_curve_cusps`] at a parameter given by the edge's
+/// construction instead of one searched for. The edge's geometry and every tolerance stay as
+/// they are; the split is kept only when every resulting edge and trim passes.
+///
+/// # Errors
+/// Cancellation and arena/geometry evaluation failures.
+pub fn split_sharp_edge_at(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    param: f64,
+    env: &mut NotifyEnv<'_>,
+) -> Result<SharpEdgeSplit> {
+    k.check_cancelled(OP)?;
+    if !edge_reads_sharp(k, b, e)? {
+        return Ok(SharpEdgeSplit::NotSharp);
+    }
+    let ivl = b.edge(e)?.interval;
+    let scaled_zero = EFF_ZERO_PARAM * (1.0 + ivl.min().abs().max(ivl.max().abs()));
+    if !(param > ivl.min() + scaled_zero && param < ivl.max() - scaled_zero) {
+        return Ok(SharpEdgeSplit::NotCertified);
+    }
+    Ok(match split_3d_edge_at(k, b, e, &[param], env)? {
+        Some(split) => SharpEdgeSplit::Split(split),
+        None => SharpEdgeSplit::NotCertified,
+    })
+}
+
+/// Whether the B-spline 3D curve of `e` fails `SmBSplineCurve::Test #14` or one of its
+/// B-spline UV trims fails `Test #13`.
+fn edge_reads_sharp(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    let ends = edge_ends(k, b, e)?;
+    if let Some(CurveKind::BSpline(bs)) = b.edge(e)?.curve.as_ref().map(Curve::kind) {
+        if bs.dim() == 3 {
+            let (ok, list) =
+                check_bspline(k, bs, ObjectKey(u64::from(e.index())), None, Some(&ends))?;
+            if !ok && !failing_params_for_test(&list, 14).is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    for eu in edge::edgeuses(b, e, None, None)? {
+        let (trim_opt, holder_opt) = eu1::uv_trim_curve(b, eu)?;
+        let (Some(trim), Some(holder)) = (trim_opt, holder_opt) else {
+            continue;
+        };
+        if holder != eu {
+            continue;
+        }
+        let CurveKind::BSpline(bs) = trim.kind() else {
+            continue;
+        };
+        if bs.dim() != 2 {
+            continue;
+        }
+        let Some(f) = eu1::face(b, holder)? else {
+            continue;
+        };
+        let Some(surface) = b
+            .face(f)?
+            .surface
+            .as_ref()
+            .map(Surface::clone_for_evaluation)
+            .transpose()?
+        else {
+            continue;
+        };
+        let (ok, list) = check_bspline(
+            k,
+            bs,
+            ObjectKey(u64::from(holder.index())),
+            Some(&surface),
+            Some(&ends),
+        )?;
+        if !ok && !failing_params_for_test(&list, 13).is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Evaluates `BSplineCurve::assert_valid_on_edge` and returns `(passed, reports)`.
@@ -1076,7 +1143,6 @@ fn try_split_3d_cusp_edge(
     t_fails: &[f64],
     env: &mut NotifyEnv<'_>,
 ) -> Result<Option<SplitCuspEdge>> {
-    let edge_tol = edge::tolerance(b, e)?;
     let (lo, hi) = (ivl.min(), ivl.max());
     let scaled_zero = EFF_ZERO_PARAM * (1.0 + lo.abs().max(hi.abs()));
     let mut split_params: Vec<f64> = Vec::new();
@@ -1124,6 +1190,22 @@ fn try_split_3d_cusp_edge(
         return Ok(None);
     }
     split_params.sort_by(f64::total_cmp);
+    split_3d_edge_at(k, b, e, &split_params, env)
+}
+
+/// Splits `e` at the sorted `split_params`, keeping exact edge geometry and zero tolerance
+/// growth, accepted only as [`validate_split_3d_cusp_edge`] certifies it. Rolls back `b` on
+/// refusal.
+fn split_3d_edge_at(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    split_params: &[f64],
+    env: &mut NotifyEnv<'_>,
+) -> Result<Option<SplitCuspEdge>> {
+    let edge_tol = edge::tolerance(b, e)?;
+    let ivl = b.edge(e)?.interval;
+    let scaled_zero = EFF_ZERO_PARAM * (1.0 + ivl.min().abs().max(ivl.max().abs()));
 
     // Validate in a rollback boundary with an isolated `NotifyEnv` (`context: Some(tmp_ctx)`)
     // so `issue_curve_identity` can allocate temporary keys without notifying the caller's
@@ -1139,7 +1221,7 @@ fn try_split_3d_cusp_edge(
                 context: Some(&mut tmp_ctx),
                 key_of: env.key_of,
             };
-            validate_split_3d_cusp_edge(k, b, e, edge_tol, scaled_zero, &split_params, &mut tmp_env)
+            validate_split_3d_cusp_edge(k, b, e, edge_tol, scaled_zero, split_params, &mut tmp_env)
         },
         |_| false,
     )?;
