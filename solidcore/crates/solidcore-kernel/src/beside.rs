@@ -14,11 +14,17 @@
 
 use crate::kernel::{Counted, Kernel};
 
+/// The most threads one call shares its items over (the caller and the kept workers):
+/// keeps desktop cores busy up to 32 threads while avoiding the Rayon steal-loop spin and
+/// cross-socket contention that slow down calls and multiply CPU time on many-core servers
+/// (64-152+ threads).
+const MOST_WORKERS: usize = 32;
+
 /// The most threads [`on_threads_started_now`] starts for one call (the cap the kept pool had
-/// before it took every core): a call from a mesher's Rayon thread starts its threads anew,
-/// and each of that pool's threads (one per core) may make such a call at once, so a cap per
-/// call keeps the threads in flight to a few per core, where every core per call would start
-/// cores x cores short-lived threads for items of tens of microseconds.
+/// before it took up to [`MOST_WORKERS`] cores): a call from a mesher's Rayon thread starts its
+/// threads anew, and each of that pool's threads (one per core) may make such a call at once,
+/// so a cap per call keeps the threads in flight to a few per core, where every core per call
+/// would start cores x cores short-lived threads for items of tens of microseconds.
 const MOST_STARTED: usize = 8;
 
 /// A kept worker's stack, as `solidcore_par`'s threads take.
@@ -56,20 +62,41 @@ fn nesting_item() -> bool {
     cfg!(not(target_arch = "wasm32")) && NESTING_ITEM.with(core::cell::Cell::get)
 }
 
-/// The threads a call may share its items over ([`solidcore_par::threads`]: the cores on the
-/// desktop, the worker pool's in the browser build with threads, else 1): the caller and the
-/// pool's workers. Every core, not a fixed few: a call's answers are taken in item order
-/// whatever the threads, so how many work them out changes only how soon they are ready (a
-/// G^n section certificate's spans worked out ahead, a body's trim pieces' integrals).
+/// How many threads a call shares its items over when the machine offers `available`: every
+/// core up to [`MOST_WORKERS`].
+const fn workers_for(available: usize) -> usize {
+    if available < MOST_WORKERS {
+        available
+    } else {
+        MOST_WORKERS
+    }
+}
+
+/// The items a round-at-a-time caller hands over at once when the machine offers `available`:
+/// one for each thread a call shares them over, at least 8 and at most [`MOST_WORKERS`].
+const fn one_round_for(available: usize) -> usize {
+    let workers = workers_for(available);
+    if workers < 8 {
+        8
+    } else {
+        workers
+    }
+}
+
+/// The threads a call may share its items over ([`solidcore_par::threads`] capped at
+/// [`MOST_WORKERS`]: the cores on the desktop, the worker pool's in the browser build with
+/// threads, else 1): the caller and the pool's workers. A call's answers are taken in item
+/// order whatever the threads, so how many work them out changes only how soon they are ready
+/// (a G^n section certificate's spans worked out ahead, a body's trim pieces' integrals).
 fn cores() -> usize {
-    solidcore_par::threads()
+    workers_for(solidcore_par::threads())
 }
 
 /// The items a caller that works its items out a round at a time hands over at once: one for
-/// each thread a call shares them over (the caller and the kept workers), and never fewer
-/// than 8, the most threads a call took before it took every core.
+/// each thread a call shares them over (the caller and the kept workers), at least 8 and at
+/// most [`MOST_WORKERS`].
 pub(crate) fn one_round() -> usize {
-    cores().max(8)
+    one_round_for(solidcore_par::threads())
 }
 
 /// Whether [`work_beside`] works nothing out beside each other for `k`, whatever the items:
@@ -187,6 +214,52 @@ pub(crate) fn work_beside<T: Send>(
     work: impl Fn(&Kernel, usize) -> T + Sync,
 ) -> Option<Vec<(T, Counted)>> {
     share(k, n, &work, false)
+}
+
+/// `work(kernel, i)` for each `i` in `0..n` in order, handing each `Ok` answer to `keep` up to
+/// the first `Err`, which is returned. When `beside` is true and [`declines`] is false, items
+/// are prepared in bounded rounds of `one_round().saturating_mul(4)` via [`work_beside`],
+/// adding each taken item's work counts (`k.work_counters.add_counted`) in item order up to and
+/// including the first error, so past an early failure at most the rest of its round is worked
+/// out; a round the workers decline runs serially on this thread.
+pub(crate) fn work_in_rounds<T: Send, E: Send>(
+    k: &Kernel,
+    n: usize,
+    beside: bool,
+    work: impl Fn(&Kernel, usize) -> Result<T, E> + Sync,
+    mut keep: impl FnMut(T),
+) -> Result<(), E> {
+    let parallel = beside && !declines(k);
+    // (a few items for each thread: enough to keep them busy, few past an early error)
+    let round = if parallel {
+        one_round().saturating_mul(4)
+    } else {
+        n
+    };
+    let mut start = 0;
+    while start < n {
+        let end = n.min(start.saturating_add(round.max(1)));
+        let done = if parallel {
+            work_beside(k, end - start, |wk, j| work(wk, start + j))
+        } else {
+            None
+        };
+        match done {
+            Some(done) => {
+                for (answer, counted) in done {
+                    k.work_counters.add_counted(&counted);
+                    keep(answer?);
+                }
+            }
+            None => {
+                for i in start..end {
+                    keep(work(k, i)?);
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(())
 }
 
 /// [`work_beside`] whose items may share items of their own over the kept pool once more
@@ -515,7 +588,36 @@ mod tests {
         assert!(threads.len() > 1, "{} threads", threads.len());
     }
 
-    /// The kept workers and the caller are every core: none left idle by a fixed cap.
+    /// The kept pool and the work-ahead batch stay within [`MOST_WORKERS`] even on many-core
+    /// machines, so short calls do not spin up a server-wide Rayon pool.
+    #[test]
+    fn the_pool_and_round_stay_within_32_threads() {
+        assert_eq!(workers_for(1), 1);
+        assert_eq!(workers_for(8), 8);
+        assert_eq!(workers_for(MOST_WORKERS), MOST_WORKERS);
+        assert_eq!(workers_for(64), MOST_WORKERS);
+        assert_eq!(workers_for(152), MOST_WORKERS);
+        assert_eq!(one_round_for(1), 8);
+        assert_eq!(one_round_for(8), 8);
+        assert_eq!(one_round_for(MOST_WORKERS), MOST_WORKERS);
+        assert_eq!(one_round_for(152), MOST_WORKERS);
+        if cores() < 2 {
+            return;
+        }
+        let threads = pool().map(rayon::ThreadPool::current_num_threads);
+        assert!(
+            threads.is_some_and(|n| n < MOST_WORKERS),
+            "kept pool has {threads:?} workers, expected at most {}",
+            MOST_WORKERS - 1
+        );
+        let round = one_round();
+        assert!(
+            round <= MOST_WORKERS,
+            "one_round() is {round}, expected at most {MOST_WORKERS}"
+        );
+    }
+
+    /// The kept workers and the caller are every core up to [`MOST_WORKERS`].
     #[test]
     fn the_pool_keeps_a_worker_for_every_core_but_the_callers() {
         if cores() < 2 {
@@ -626,5 +728,83 @@ mod tests {
         let panicked = std::panic::catch_unwind(|| among_workers(|| panic!("an item panics")));
         assert!(panicked.is_err());
         assert!(!declines(&k));
+    }
+
+    #[test]
+    fn work_in_rounds_bounds_speculative_work_and_counts_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let round = one_round().saturating_mul(4);
+        let total = round * 4;
+        let parallel_expected = solidcore_par::threads() >= 2;
+        let (k, kept, prepared) = loop {
+            let k = Kernel::default();
+            if parallel_expected {
+                assert!(!declines(&k));
+            }
+            let ran = AtomicUsize::new(0);
+            let mut kept = Vec::new();
+            let err = work_in_rounds(
+                &k,
+                total,
+                true,
+                |wk, idx| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    wk.work_counters.add_mass_iso_evaluation();
+                    if idx == 1 {
+                        return Err("first error");
+                    }
+                    if idx == 5 {
+                        return Err("later error");
+                    }
+                    Ok(idx)
+                },
+                |v| kept.push(v),
+            )
+            .unwrap_err();
+            assert_eq!(err, "first error");
+            let prepared = ran.load(Ordering::Relaxed);
+            // Wait while another test in the same process holds `POOL_BUSY` (as
+            // `beside_when_free` does), so we exercise the parallel round path when >= 2
+            // threads are available.
+            if parallel_expected && prepared <= 2 {
+                std::thread::yield_now();
+                continue;
+            }
+            break (k, kept, prepared);
+        };
+        assert_eq!(kept, [0]);
+        assert!(
+            prepared <= round,
+            "must stop after at most one round ({round}), prepared {prepared} of {total}"
+        );
+        if parallel_expected {
+            assert_eq!(
+                prepared, round,
+                "parallel round must prepare exactly round 0 ({round}) items before stopping"
+            );
+        }
+        // Only items 0 and 1 (up to and including the first error) are charged to `k`.
+        let k_serial = Kernel::default();
+        let mut kept_serial = Vec::new();
+        let err_serial = work_in_rounds(
+            &k_serial,
+            total,
+            false,
+            |wk, idx| {
+                wk.work_counters.add_mass_iso_evaluation();
+                if idx == 1 {
+                    return Err("first error");
+                }
+                Ok(idx)
+            },
+            |v| kept_serial.push(v),
+        )
+        .unwrap_err();
+        assert_eq!(err_serial, "first error");
+        assert_eq!(kept_serial, [0]);
+        assert_eq!(
+            format!("{:?}", k.work_counters),
+            format!("{:?}", k_serial.work_counters)
+        );
     }
 }

@@ -4138,34 +4138,20 @@ fn clean_degenerate_trims(
         }
     }
 
-    let prepped: Vec<TrimCleanupPrep> = if holders.len() >= 8 && !crate::beside::declines(k) {
-        let b_ref: &Brep = b;
-        if let Some(made) = crate::beside::work_beside(k, holders.len(), |wk, idx| {
+    let mut prepped: Vec<TrimCleanupPrep> = Vec::new();
+    let b_ref: &Brep = b;
+    crate::beside::work_in_rounds(
+        k,
+        holders.len(),
+        holders.len() >= 8,
+        |wk, idx| {
             let Some(&(e, holder, f)) = holders.get(idx) else {
                 return Ok(TrimCleanupPrep::Clean);
             };
             prepare_clean_degenerate_trim(wk, b_ref, e, holder, f)
-        }) {
-            let mut out = Vec::with_capacity(holders.len());
-            for (res, counted) in made {
-                k.work_counters.add_counted(&counted);
-                out.push(res?);
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(holders.len());
-            for &(e, holder, f) in &holders {
-                out.push(prepare_clean_degenerate_trim(k, b, e, holder, f)?);
-            }
-            out
-        }
-    } else {
-        let mut out = Vec::with_capacity(holders.len());
-        for &(e, holder, f) in &holders {
-            out.push(prepare_clean_degenerate_trim(k, b, e, holder, f)?);
-        }
-        out
-    };
+        },
+        |prep| prepped.push(prep),
+    )?;
 
     for ((e, holder, f), prep) in holders.into_iter().zip(prepped) {
         k.check_cancelled(OP)?;
@@ -4407,34 +4393,20 @@ fn cut_degenerate_pieces_with_early(
         }
     };
 
-    let prepped: Vec<EdgeCutPrep> = if edges.len() >= 8 && !crate::beside::declines(k) {
-        let b_ref: &Brep = b;
-        if let Some(made) = crate::beside::work_beside(k, edges.len(), |wk, idx| {
+    let mut prepped: Vec<EdgeCutPrep> = Vec::new();
+    let b_ref: &Brep = b;
+    crate::beside::work_in_rounds(
+        k,
+        edges.len(),
+        edges.len() >= 8,
+        |wk, idx| {
             let Some(&e) = edges.get(idx) else {
                 return Ok(EdgeCutPrep::Skip);
             };
             prep_edge(wk, b_ref, e)
-        }) {
-            let mut out = Vec::with_capacity(edges.len());
-            for (res, counted) in made {
-                k.work_counters.add_counted(&counted);
-                out.push(res?);
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(edges.len());
-            for &e in &edges {
-                out.push(prep_edge(k, b, e)?);
-            }
-            out
-        }
-    } else {
-        let mut out = Vec::with_capacity(edges.len());
-        for &e in &edges {
-            out.push(prep_edge(k, b, e)?);
-        }
-        out
-    };
+        },
+        |prep| prepped.push(prep),
+    )?;
 
     let mut any = false;
     for (e, prep) in edges.into_iter().zip(prepped) {

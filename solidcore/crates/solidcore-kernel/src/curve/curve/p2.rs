@@ -704,9 +704,24 @@ impl Curve {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         Surface::check_curve_evaluation_copy_depth(self, 0)?;
+        Ok(self.detach_copy(true))
+    }
+
+    /// Exact copy keeping this curve's owner and cached edge tolerance (and, when
+    /// `keep_notify_identity` is true, its notification identity) when a copy-on-write
+    /// topology arena detaches from a sharing snapshot.
+    ///
+    /// Safety of calling [`Self::clone_exact_bounded`] without re-checking depth: every curve
+    /// stored in a [`crate::topology::Brep`]'s `edges` or `edgeuses` arena was constructed
+    /// through validated kernel factories or replacement paths bounded by
+    /// `MAX_GEOMETRY_NESTING` (the same invariant relied on by
+    /// [`crate::curve::crv_on_surf::CrvOnSurf::clone_exact_shared`] and [`Clone::clone`]).
+    pub(crate) fn detach_copy(&self, keep_notify_identity: bool) -> Self {
         let mut copy = self.clone_exact_bounded();
-        copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        if keep_notify_identity {
+            copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
+        }
+        copy
     }
 
     /// Exact recursive copy after the caller validates the complete geometry graph.
