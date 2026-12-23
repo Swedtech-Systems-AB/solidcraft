@@ -326,6 +326,27 @@ impl<I: ArenaId, T> Arena<I, T> {
     }
 }
 
+/// Removes `id` from one of the B-rep's owning lists (`face_list`, `edge_list`,
+/// `vertex_list`), leaving the list `retain(|&x| x != id)` leaves. Each list holds every id
+/// at most once: [`Arena`] ids are never reused, the lists are appended only with the fresh
+/// id of a new record and replaced only by an order holding every record exactly once
+/// (`Brep::set_*_list`). So the one occurrence is removed. It is found by a binary search
+/// (the lists ascend unless an importer reordered them; the search's index is used only when
+/// it names `id`), else by a scan from the end (the stitch and glue edits delete records
+/// made last), and taken out with one move of the list's tail, not a pass over the whole
+/// list per removal.
+pub(crate) fn remove_listed<I: Copy + Ord>(list: &mut Vec<I>, id: I) {
+    let at = match list.binary_search(&id) {
+        Ok(at) if list.get(at) == Some(&id) => Some(at),
+        _ => list.iter().rposition(|&x| x == id),
+    };
+    if let Some(at) = at {
+        if at < list.len() {
+            list.remove(at);
+        }
+    }
+}
+
 /// The iterator behind [`Arena::iter`]: `(id, item)` in insertion order, skipping
 /// removed items.
 #[derive(Debug, Clone)]
@@ -854,6 +875,11 @@ pub struct Brep {
     /// without one.
     geometry_writes: Stamped<GeometryWriteLog>,
     heal_undo: Stamped<Option<Box<HealUndo>>>,
+    /// (not upstream) Faces whose skeleton caches (`Face::loops` and every member
+    /// `Loop::{face, edges}`) are verified equal to their authoritative use-arena derivation
+    /// as of the recorded `(faces, faceuses, loopuses, edgeuses, loops)` write stamps. Any
+    /// mutation to those arenas outside an incremental sync automatically invalidates it.
+    synced_face_caches: Stamped<FaceCacheSyncTracker>,
 }
 
 /// Original records, once per id, for topology-preserving local repairs and cache-populating
@@ -893,6 +919,10 @@ struct HealUndo {
     geometry_owner_keys:
         Option<std::collections::BTreeMap<EntityRef, crate::geom::object::ObjectRef>>,
     attributes: Option<AttributeStore>,
+    infinite_region: Option<RegionId>,
+    model_size_estimate: f64,
+    large_small_size_ratio: f64,
+    synced_face_caches: FaceCacheSyncTracker,
 }
 
 impl HealUndo {
@@ -921,6 +951,10 @@ impl HealUndo {
             trim_cover_raises: None,
             geometry_owner_keys: None,
             attributes: None,
+            infinite_region: *b.infinite_region,
+            model_size_estimate: *b.model_size_estimate,
+            large_small_size_ratio: *b.large_small_size_ratio,
+            synced_face_caches: b.synced_face_caches.clone(),
         }
     }
 
@@ -944,8 +978,8 @@ impl HealUndo {
     /// no record, the scalars, the lists and stores it keeps, its own slot (empty again), and
     /// the geometry write log, which no result reads ([`GeometryWriteLog`]; a log the edit
     /// wrote to no longer proves its writes, so it is not trusted after). The rest (the
-    /// list orders, the size state, the progress tag, the removal log) it does not keep.
-    fn puts_back(&self, b: &Brep) -> [bool; 34] {
+    /// list orders, the progress tag, the removal log) it does not keep.
+    fn puts_back(&self, b: &Brep) -> [bool; 35] {
         let a = Self::arena_counts(b);
         let same = |i: usize| a.get(i) == self.arena_counts.get(i);
         [
@@ -955,7 +989,7 @@ impl HealUndo {
             same(3),                                               // edges
             same(4),                                               // vertices
             same(5),                                               // regions
-            false,                                                 // infinite_region
+            true,                                                  // infinite_region
             same(6),                                               // faceuses
             same(7),                                               // loopuses
             same(8),                                               // edgeuses
@@ -969,8 +1003,8 @@ impl HealUndo {
             false,                                                 // edge_list
             false,                                                 // vertex_list
             true,                                                  // editing_enabled
-            false,                                                 // model_size_estimate
-            false,                                                 // large_small_size_ratio
+            true,                                                  // model_size_estimate
+            true,                                                  // large_small_size_ratio
             b.deleted_surfaces.len() >= self.deleted_surfaces_len, // deleted_surfaces
             true,                                                  // surface_owner_cleared
             true,                                                  // naming
@@ -983,6 +1017,7 @@ impl HealUndo {
             self.trim_cover_raises.is_some(),                      // trim_cover_raises
             true,                                                  // geometry_writes
             true,                                                  // heal_undo
+            true,                                                  // synced_face_caches
         ]
     }
 
@@ -1034,6 +1069,11 @@ impl HealUndo {
         *b.key = self.key;
         *b.naming = self.naming;
         *b.notify_identity = self.notify_identity;
+        *b.infinite_region = self.infinite_region;
+        *b.model_size_estimate = self.model_size_estimate;
+        *b.large_small_size_ratio = self.large_small_size_ratio;
+        // (its stamps are those of the arenas as they came in, which the rollback gives back)
+        *b.synced_face_caches = self.synced_face_caches;
         if b.deleted_surfaces.len() > self.deleted_surfaces_len {
             b.deleted_surfaces.truncate(self.deleted_surfaces_len);
         }
@@ -1047,6 +1087,23 @@ impl HealUndo {
             *b.attributes = attrs;
         }
         Ok(())
+    }
+}
+
+/// Verified face-cache sync stamps for [`Brep`]; `Debug` hides internal stamp state just like
+/// [`GeometryWriteLog`]. Boxed so `Brep` grows by one pointer, not by the stamp array.
+#[derive(Default, Clone, PartialEq, Eq)]
+struct FaceCacheSyncTracker(Option<Box<FaceCacheSync>>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct FaceCacheSync {
+    stamps: [Stamp; 5],
+    faces: [Option<FaceId>; 2],
+}
+
+impl core::fmt::Debug for FaceCacheSyncTracker {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("FaceCacheSyncTracker")
     }
 }
 
@@ -1234,6 +1291,7 @@ impl Brep {
             trim_cover_raises: Stamped::new((*self.trim_cover_raises).clone(), &origin),
             geometry_writes: Stamped::new(GeometryWriteLog::default(), &origin),
             heal_undo: Stamped::new(None, &origin),
+            synced_face_caches: Stamped::new(FaceCacheSyncTracker::default(), &origin),
         }
     }
 }
@@ -1241,9 +1299,53 @@ impl Brep {
 /// The write stamps of every field of a [`Brep`] ([`Brep::write_stamps`]): equal for
 /// two readings exactly when no field was mutably accessed or replaced between them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WriteStamps([Stamp; 34]);
+pub struct WriteStamps([Stamp; 35]);
 
 impl Brep {
+    /// Current arena write stamps covering every authoritative source of `Face::loops` and
+    /// `Loop::{face, edges}` caches.
+    fn face_cache_sync_stamps(&self) -> [Stamp; 5] {
+        [
+            self.faces.stamp(),
+            self.faceuses.stamp(),
+            self.loopuses.stamp(),
+            self.edgeuses.stamp(),
+            self.loops.stamp(),
+        ]
+    }
+
+    /// Whether `face`'s `Face::loops` and every member `Loop::{face, edges}` cache are proven
+    /// synchronized with the current authoritative use arenas.
+    #[must_use]
+    pub(crate) fn is_face_cache_synced(&self, face: FaceId) -> bool {
+        self.synced_face_caches.0.as_deref().is_some_and(|sync| {
+            sync.stamps == self.face_cache_sync_stamps() && sync.faces.contains(&Some(face))
+        })
+    }
+
+    /// Records that `primary` (and optional `secondary`, e.g. a split face) have completely
+    /// synchronized `Face::loops` and member `Loop::{face, edges}` caches as of the current
+    /// authoritative arena write stamps.
+    pub(crate) fn mark_faces_cache_synced(&mut self, primary: FaceId, secondary: Option<FaceId>) {
+        let stamps = self.face_cache_sync_stamps();
+        let faces = [Some(primary), secondary];
+        match self.synced_face_caches.0.as_deref_mut() {
+            Some(sync) => {
+                sync.stamps = stamps;
+                sync.faces = faces;
+            }
+            None => {
+                self.synced_face_caches.0 = Some(Box::new(FaceCacheSync { stamps, faces }));
+            }
+        }
+    }
+
+    /// (not upstream) Identity and write counter of the face arena (zero `Arc` clones).
+    #[must_use]
+    pub(crate) fn faces_write_stamp(&self) -> (&Origin, u64) {
+        (self.faces.origin(), self.faces.writes())
+    }
+
     /// (not upstream) The stamps of every field (see [`stamped`]). Two readings are
     /// equal only when nothing wrote to the B-rep between them: no `*_mut` accessor, no
     /// record added or removed, no setter, no copy put in its place. A mutable access
@@ -1285,6 +1387,7 @@ impl Brep {
             trim_cover_raises,
             geometry_writes,
             heal_undo,
+            synced_face_caches,
         } = self;
         WriteStamps([
             shells.stamp(),
@@ -1321,6 +1424,7 @@ impl Brep {
             trim_cover_raises.stamp(),
             geometry_writes.stamp(),
             heal_undo.stamp(),
+            synced_face_caches.stamp(),
         ])
     }
 }
@@ -1329,7 +1433,7 @@ impl Brep {
     /// (not upstream) Gives each field the stamp `stamps` holds for it, in
     /// [`Brep::write_stamps`]' order, without counting a write: for a rollback that knows which
     /// stamps the fields' values have (see [`stamped`]).
-    fn set_write_stamps(&mut self, stamps: [Stamp; 34]) {
+    fn set_write_stamps(&mut self, stamps: [Stamp; 35]) {
         let Self {
             shells,
             faces,
@@ -1365,8 +1469,9 @@ impl Brep {
             trim_cover_raises,
             geometry_writes,
             heal_undo,
+            synced_face_caches,
         } = self;
-        let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26, s27, s28, s29, s30, s31, s32, s33] =
+        let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26, s27, s28, s29, s30, s31, s32, s33, s34] =
             stamps;
         shells.set_stamp(s0);
         faces.set_stamp(s1);
@@ -1402,6 +1507,7 @@ impl Brep {
         trim_cover_raises.set_stamp(s31);
         geometry_writes.set_stamp(s32);
         heal_undo.set_stamp(s33);
+        synced_face_caches.set_stamp(s34);
     }
 }
 
@@ -1443,6 +1549,7 @@ impl Default for Brep {
             trim_cover_raises: Stamped::new(TrimCoverRaises::default(), &origin),
             geometry_writes: Stamped::new(GeometryWriteLog::default(), &origin),
             heal_undo: Stamped::new(None, &origin),
+            synced_face_caches: Stamped::new(FaceCacheSyncTracker::default(), &origin),
         }
     }
 }
@@ -1967,10 +2074,15 @@ impl Brep {
         *self.heal_undo = Some(Box::new(HealUndo::begin(self)));
         let scratch = Origin::new();
         self.set_write_stamps(core::array::from_fn(|_| Stamp::first(&scratch)));
-        let result = catch_unwind(AssertUnwindSafe(|| edit(self)));
+        // (`keep` too: a panic in it leaves the B-rep as one in `edit` does)
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let answer = edit(self);
+            let kept = keep(&answer);
+            (answer, kept)
+        }));
         let undo = self.heal_undo.take();
         let during = self.write_stamps();
-        let kept = matches!(&result, Ok(answer) if keep(answer));
+        let kept = matches!(&result, Ok((_, true)));
         let mut puts_back = None;
         if !kept {
             if let Some(undo) = undo {
@@ -1985,7 +2097,7 @@ impl Brep {
         }
         self.settle_write_stamps(&entry, &scratch, &during, puts_back);
         match result {
-            Ok(answer) => answer,
+            Ok((answer, _)) => answer,
             Err(panic) => resume_unwind(panic),
         }
     }
@@ -1999,12 +2111,12 @@ impl Brep {
         entry: &WriteStamps,
         scratch: &Origin,
         during: &WriteStamps,
-        puts_back: Option<[bool; 34]>,
+        puts_back: Option<[bool; 35]>,
     ) {
         if during.0.iter().any(|s| s.origin() != scratch) {
             return;
         }
-        let puts_back = puts_back.unwrap_or([false; 34]);
+        let puts_back = puts_back.unwrap_or([false; 35]);
         let settled = core::array::from_fn(|i| match (entry.0.get(i), during.0.get(i)) {
             (Some(came), Some(now)) => {
                 if puts_back.get(i).copied().unwrap_or(false) || now.writes() == 0 {
@@ -2013,7 +2125,7 @@ impl Brep {
                     came.after(now.writes())
                 }
             }
-            // every index is below 34: both arrays have one stamp per field
+            // every index is below 35: both arrays have one stamp per field
             _ => Stamp::first(scratch),
         });
         self.set_write_stamps(settled);
@@ -2960,7 +3072,7 @@ impl Brep {
     /// face leaves the B-rep's face list; no other unlinking.
     pub fn remove_face_record(&mut self, id: FaceId) -> Result<Face> {
         let face = self.remove_face_record_unlisted(id)?;
-        self.face_list.retain(|&x| x != id);
+        remove_listed(&mut self.face_list, id);
         Ok(face)
     }
 
@@ -2996,7 +3108,7 @@ impl Brep {
     /// edge leaves the B-rep's edge list; no other unlinking.
     pub fn remove_edge_record(&mut self, id: EdgeId) -> Result<Edge> {
         let edge = self.remove_edge_record_unlisted(id)?;
-        self.edge_list.retain(|&x| x != id);
+        remove_listed(&mut self.edge_list, id);
         Ok(edge)
     }
 
@@ -3027,7 +3139,7 @@ impl Brep {
     /// the vertex leaves the B-rep's vertex list; no other unlinking.
     pub fn remove_vertex_record(&mut self, id: VertexId) -> Result<Vertex> {
         let vertex = self.remove_vertex_record_unlisted(id)?;
-        self.vertex_list.retain(|&x| x != id);
+        remove_listed(&mut self.vertex_list, id);
         Ok(vertex)
     }
 
@@ -3801,6 +3913,85 @@ mod tests {
         assert_eq!(summary(&b), before);
     }
 
+    /// A refused local rollback puts back what a B-rep holds beside its records and lists: the
+    /// size estimate and ratio an edit sets and its infinite region. So does one whose edit, or
+    /// whose `keep`, unwinds, and an enclosing one that refuses what a nested one kept.
+    #[test]
+    fn a_refused_local_rollback_puts_back_the_size_state_and_infinite_region() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut k = crate::kernel::Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0)
+                .unwrap();
+        let state = |b: &Brep| {
+            (
+                b.infinite_region(),
+                b.model_size_estimate.to_bits(),
+                b.large_small_size_ratio.to_bits(),
+            )
+        };
+        let before = state(&b);
+        let stamps = b.write_stamps();
+        let write = |b: &mut Brep| {
+            b.set_infinite_region_record(None);
+            *b.model_size_estimate = 1234.0;
+            *b.large_small_size_ratio = 77.0;
+        };
+        let refused: Result<()> = b.with_local_rollback(
+            |b| {
+                write(b);
+                assert_ne!(state(b), before);
+                Ok(())
+            },
+            |_| false,
+        );
+        refused.unwrap();
+        assert_eq!(state(&b), before, "refused");
+        assert_eq!(b.write_stamps(), stamps, "refused: as it came in");
+
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _: Result<()> = b.with_local_rollback(
+                |b| {
+                    write(b);
+                    panic!("the edit is interrupted")
+                },
+                Result::is_ok,
+            );
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(state(&b), before, "unwound");
+
+        let judged = catch_unwind(AssertUnwindSafe(|| {
+            b.with_local_rollback(
+                |b| {
+                    write(b);
+                    Ok(())
+                },
+                |_| panic!("the judgement is interrupted"),
+            )
+        }));
+        assert!(judged.is_err());
+        assert_eq!(state(&b), before, "unwound in keep");
+        assert!(b.heal_undo.is_none());
+
+        let nested: Result<()> = b.with_local_rollback(
+            |b| {
+                b.with_local_rollback(
+                    |b| {
+                        write(b);
+                        Ok(())
+                    },
+                    Result::is_ok,
+                )?;
+                assert_ne!(state(b), before);
+                Err(SolidError::invalid_input("heal", "refused"))
+            },
+            Result::is_ok,
+        );
+        assert!(nested.is_err());
+        assert_eq!(state(&b), before, "nested");
+    }
+
     /// A local rollback inside another one keeps the enclosing undo log, whether the inner edit
     /// is refused, kept, or unwinds: the refused outer edit then puts back the tolerance and the
     /// vertex as they came in, also where both edits wrote them.
@@ -4085,5 +4276,57 @@ mod tests {
                 .notify_key(),
             Some(eu1_notify)
         );
+    }
+
+    /// `remove_listed` leaves an owning list as `retain(|&x| x != id)` does, whatever the
+    /// list's order (ascending, as the records were made, or an importer's) and wherever the
+    /// id is (head, middle, tail, absent), and the B-rep's removals leave the lists, and
+    /// their write stamps, as before.
+    #[test]
+    fn remove_listed_matches_retain() {
+        let ascending: Vec<VertexId> = (0..40).map(VertexId::from_index).collect();
+        let mut shuffled = ascending.clone();
+        shuffled.reverse();
+        shuffled.swap(3, 17);
+        shuffled.swap(0, 39);
+        let mut sparse: Vec<VertexId> = (0..40).step_by(3).map(VertexId::from_index).collect();
+        sparse.rotate_left(5);
+        for list in [ascending, shuffled, sparse, Vec::new()] {
+            for id in (0..42).map(VertexId::from_index) {
+                let mut got = list.clone();
+                remove_listed(&mut got, id);
+                let mut want = list.clone();
+                want.retain(|&x| x != id);
+                assert_eq!(got, want, "{id:?} from {list:?}");
+            }
+        }
+
+        // through the B-rep: records removed from the head, middle and tail, after an
+        // importer's reorder too; each removal bumps the list's write stamp
+        let mut b = Brep::new();
+        let vs: Vec<VertexId> = (0..12)
+            .map(|i| b.add_vertex(Point3::new(f64::from(i), 0.0, 0.0)).unwrap())
+            .collect();
+        let mut order = vs.clone();
+        order.reverse();
+        b.set_vertex_list(order.clone()).unwrap();
+        for &v in &[vs[0], vs[11], vs[5]] {
+            let before = b.vertex_list.stamp();
+            b.remove_vertex_record(v).unwrap();
+            order.retain(|&x| x != v);
+            assert_eq!(b.vertex_list(), order.as_slice());
+            assert_ne!(b.vertex_list.stamp(), before);
+        }
+        let v = vs[7];
+        let before = b.vertex_list.stamp();
+        b.remove_from_vertex_list(v);
+        order.retain(|&x| x != v);
+        assert_eq!(b.vertex_list(), order.as_slice());
+        assert_ne!(b.vertex_list.stamp(), before);
+        // an id no longer listed: nothing removed, still one write (as `retain`)
+        let before = b.vertex_list.stamp();
+        b.remove_from_vertex_list(v);
+        assert_eq!(b.vertex_list(), order.as_slice());
+        assert_ne!(b.vertex_list.stamp(), before);
     }
 }

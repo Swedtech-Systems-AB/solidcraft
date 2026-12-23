@@ -114,6 +114,10 @@ pub const MAX_EDGES: usize = 1 << 20;
 /// to twice the gap it is given).
 pub(super) const GAP_SHARE: f64 = 0.5;
 
+/// The share of the distance a cleaned trim may lie from its original below which a tighter
+/// bound changes nothing: the bound is not refined further there.
+const CLEANED_ENOUGH: f64 = 1.0e-3;
+
 /// Why an edit was not made: the proof it needs was not found.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Refusal {
@@ -1691,6 +1695,113 @@ pub(super) fn rebind_affected_edges(
         }
     }
     Ok(())
+}
+
+/// Only non-cascading scalar changes belong here.
+#[derive(Clone, Copy)]
+pub(super) enum WidthTarget {
+    Edge(EdgeId),
+    Vertex(VertexId),
+}
+
+impl WidthTarget {
+    fn set(self, b: &mut Brep, width: f64) -> Result<()> {
+        match self {
+            Self::Edge(e) => edge::set_tolerance(b, e, width, false, false),
+            Self::Vertex(v) => {
+                vertex::set_tolerance(b, v, width, false, false)?;
+                reset_vertex_gap_caches(b, v)
+            }
+        }
+    }
+}
+
+pub(super) fn try_width(
+    k: &mut Kernel,
+    b: &mut Brep,
+    index: &LocalIndex,
+    faces: &[FaceId],
+    edges: &[EdgeId],
+    target: WidthTarget,
+    width: f64,
+) -> Result<bool> {
+    // Named bodies run both local checks. They can populate caches beyond the
+    // target, so retain the normal snapshot and rollback for that path.
+    if b.naming() != NamingScheme::Unknown {
+        return try_non_regressing_local(k, b, index, faces, edges, |b| target.set(b, width));
+    }
+
+    // local_check returns None before inspecting an unnamed body. Resolve
+    // every fallible lookup before writing the scalar or clearing any gaps.
+    // Neither setter cascades or changes the vertex-use list.
+    let preflight = || -> Result<()> {
+        match target {
+            WidthTarget::Edge(e) => {
+                b.edge(e)?;
+            }
+            WidthTarget::Vertex(v) => {
+                for &vu in &b.vertex(v)?.vertexuses {
+                    b.vertexuse(vu)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    match preflight() {
+        Ok(()) => {
+            target.set(b, width)?;
+            Ok(true)
+        }
+        Err(e) if is_fatal_error(&e) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+    #[test]
+    fn unnamed_width_edits_match_snapshot_and_refuse_a_dangling_use() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0)
+                .unwrap();
+        b.set_naming(NamingScheme::Unknown);
+        let index = LocalIndex::default();
+        let e = b.edge_list()[0];
+        let v = b.vertex_list()[0];
+        let mut reference = b.clone_standing_for_self_keeping_definitions().unwrap();
+        for t in [WidthTarget::Edge(e), WidthTarget::Vertex(v)] {
+            let expected =
+                try_non_regressing_local(&mut k, &mut reference, &index, &[], &[], |b| t.set(b, 0.125))
+                    .unwrap();
+            assert!(expected);
+            assert!(try_width(&mut k, &mut b, &index, &[], &[], t, 0.125).unwrap());
+        }
+        assert_eq!(
+            b.edge(e).unwrap().tolerance,
+            reference.edge(e).unwrap().tolerance
+        );
+        assert_eq!(
+            b.vertex(v).unwrap().tolerance,
+            reference.vertex(v).unwrap().tolerance
+        );
+        let uses = |b: &Brep| {
+            b.vertexuses()
+                .iter()
+                .map(|(i, u)| (i, *u))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(uses(&b), uses(&reference));
+        let before = uses(&b);
+        b.vertex_mut(v)
+            .unwrap()
+            .vertexuses
+            .push(VertexuseId::from_index(100000));
+        assert!(!try_width(&mut k, &mut b, &index, &[], &[], WidthTarget::Vertex(v), 0.25).unwrap());
+        assert_eq!(b.vertex(v).unwrap().tolerance, 0.125);
+        assert_eq!(uses(&b), before);
+    }
 }
 
 /// Run a topology-preserving tolerance or trim edit, recording writes by both checks too.
@@ -3486,7 +3597,6 @@ fn prepare_clean_ellipse_edge(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Ellipse
             [ivl.min(), ivl.max()],
             &new_c,
             new_range,
-            0.0,
             reject,
         ) {
             Ok(bounds::Screened::Upper(d)) if d.is_finite() => {
@@ -3763,18 +3873,8 @@ fn trim_is_clean(
     Ok(true)
 }
 
-/// A direct 2D UV trim cleanup whose pass-1 curve-pair bound stopped early once certified within
-/// `target_3d`. Its exact bound is refined only if `coarse_bound_3d` could raise `largest_bound`.
-struct EarlyTrimBound {
-    cut_piece_idx: usize,
-    coarse_bound_3d: f64,
-    orig_trim: BSplineCurve,
-    reparamed: BSplineCurve,
-    lip: Ivl,
-    net2: Ivl,
-}
-
-type DirectTrimResult = (Curve, f64, Option<(BSplineCurve, BSplineCurve, Ivl, Ivl)>);
+/// A cleaned trim and the certified bound of what the cleaning moves in space.
+type DirectTrimResult = (Curve, f64);
 
 /// Cleans 2D UV trim B-splines failing `SmBSplineCurve::Test #15` (measured on their face's
 /// surface) or `#3 / #4` (coincident end control points) without growing any edge or vertex
@@ -3786,30 +3886,12 @@ enum TrimCleanupPrep {
     Refused(Option<Refusal>),
 }
 
-/// Computes the largest UV-space acceptance bound `accept_uv` such that
-/// `(lip * accept_uv + net2).hi <= target_3d` (outward-rounded).
-fn uv_accept_threshold(lip: Ivl, net2: Ivl, target_3d: f64) -> f64 {
-    let avail_lo = (Ivl::from(target_3d) - net2).lo;
-    let mut accept_uv = if positive(avail_lo) && lip.hi.is_finite() && lip.hi > 0.0 {
-        (avail_lo / lip.hi) * 0.99
-    } else {
-        0.0
-    };
-    while accept_uv > 0.0 && !within((lip * Ivl::from(accept_uv) + net2).hi, target_3d) {
-        accept_uv *= 0.5;
-        if accept_uv < 1e-30 {
-            accept_uv = 0.0;
-        }
-    }
-    accept_uv
-}
-
 /// An upper bound on how far `reparamed` is from `orig_trim` in UV, knot window by knot window
-/// (each window's bound stops refining once it is `<= accept_uv`).
+/// (any bound of at most `enough` is taken as readily as a tighter one).
 fn trim_uv_diff_within(
     orig_trim: &BSplineCurve,
     reparamed: &BSplineCurve,
-    accept_uv: f64,
+    enough: f64,
 ) -> Result<f64> {
     let orig_ivl = orig_trim.natural_interval();
     let (orig_t0, orig_t1) = (orig_ivl.min(), orig_ivl.max());
@@ -3834,7 +3916,14 @@ fn trim_uv_diff_within(
             continue;
         };
         if ta < tb {
-            let d = bounds::curves_accepting(&orig_c, [ta, tb], &rep_c, [ta, tb], accept_uv)?;
+            // (nor below the largest gap so far: the bound is the largest of the pieces')
+            let d = bounds::curves_within(
+                &orig_c,
+                [ta, tb],
+                &rep_c,
+                [ta, tb],
+                enough.max(max_diff),
+            )?;
             max_diff = max_diff.max(d);
         }
     }
@@ -3939,20 +4028,14 @@ pub(crate) fn prepare_direct_trim_cleanup(
                         .sqrt();
                         let target_3d = GAP_SHARE * edge_tol;
                         let net2 = Ivl::from(2.0) * Ivl::from(net_eps2);
-                        let accept_uv = uv_accept_threshold(lip, net2, target_3d);
                         // the whole trim's bound, also where it refuses: the refusal names it
-                        let uv_diff_res = trim_uv_diff_within(orig_trim, &reparamed, accept_uv);
+                        let uv_diff_res = trim_uv_diff_within(orig_trim, &reparamed, CLEANED_ENOUGH * uv_budget);
                         if let Ok(uv_diff) = uv_diff_res {
                             let bound_3d = (lip * Ivl::from(uv_diff) + net2).hi;
                             if bound_3d.is_finite() && within(bound_3d, target_3d) {
                                 if trim_is_clean(k, &reparamed, surface, face_domain, closed, skip)?
                                 {
-                                    let early = (accept_uv > 0.0 && uv_diff > 0.0)
-                                        .then(|| (orig_trim.clone(), reparamed.clone(), lip, net2));
-                                    return Ok((
-                                        Some((Curve::from(reparamed), bound_3d, early)),
-                                        refusal,
-                                    ));
+                                    return Ok((Some((Curve::from(reparamed), bound_3d)), refusal));
                                 }
                             } else if bound_3d.is_finite() {
                                 refusal = Some(Refusal::PieceTooLong(bound_3d));
@@ -4107,7 +4190,6 @@ fn clean_degenerate_trims(
     k: &mut Kernel,
     b: &mut Brep,
     healed: &mut Healed,
-    early_trims: &mut Vec<EarlyTrimBound>,
 ) -> Result<bool> {
     let mut any = false;
     let mut seen_holders: BTreeSet<EdgeuseId> = BTreeSet::new();
@@ -4155,11 +4237,11 @@ fn clean_degenerate_trims(
 
     for ((e, holder, f), prep) in holders.into_iter().zip(prepped) {
         k.check_cancelled(OP)?;
-        let (replaced_bound, early_refine, refusal) = match prep {
+        let (replaced_bound, refusal) = match prep {
             TrimCleanupPrep::Clean => continue,
             TrimCleanupPrep::Planar { curve, gap } => {
                 if install_trim_without_growth(k, b, e, f, holder, *curve, gap)? {
-                    (Some(gap), None, None)
+                    (Some(gap), None)
                 } else {
                     // Rare fallback: planar trim was refused by `install_trim_without_growth`;
                     // run direct cleanup on the original trim identically to serial.
@@ -4229,40 +4311,29 @@ fn clean_degenerate_trims(
                         [closed_u, closed_v],
                         [skip_s, skip_e],
                     )?;
-                    if let Some((dc, db, de)) = direct {
+                    if let Some((dc, db)) = direct {
                         if install_trim_without_growth(k, b, e, f, holder, dc, 0.0)? {
-                            (Some(db), de, None)
+                            (Some(db), None)
                         } else {
-                            (None, None, dr)
+                            (None, dr)
                         }
                     } else {
-                        (None, None, dr)
+                        (None, dr)
                     }
                 }
             }
             TrimCleanupPrep::Direct(direct) => {
-                let (curve, bound_3d, early_refine) = *direct;
+                let (curve, bound_3d) = *direct;
                 if install_trim_without_growth(k, b, e, f, holder, curve, 0.0)? {
-                    (Some(bound_3d), early_refine, None)
+                    (Some(bound_3d), None)
                 } else {
-                    (None, None, None)
+                    (None, None)
                 }
             }
-            TrimCleanupPrep::Refused(r) => (None, None, r),
+            TrimCleanupPrep::Refused(r) => (None, r),
         };
         if let Some(bound) = replaced_bound {
-            let idx = healed.cut_pieces.len();
             healed.cut_pieces.push((e, bound));
-            if let Some((orig_trim, reparamed, lip, net2)) = early_refine {
-                early_trims.push(EarlyTrimBound {
-                    cut_piece_idx: idx,
-                    coarse_bound_3d: bound,
-                    orig_trim,
-                    reparamed,
-                    lip,
-                    net2,
-                });
-            }
             any = true;
         } else if !healed.refused_edges.iter().any(|(re, _)| *re == e) {
             healed
@@ -4271,55 +4342,6 @@ fn clean_degenerate_trims(
         }
     }
     Ok(any)
-}
-
-/// Refines only those early-accepted direct UV trim bounds whose coarse pass-1 upper bound
-/// strictly exceeds the running `floor_bound` of all other certified edits, guaranteeing the
-/// exact bit-for-bit same maximum `largest_bound` as full refinement on every trim while
-/// avoiding 4,096-cell subdivision on trims proved strictly below the maximum.
-fn refine_early_trim_bounds(
-    k: &Kernel,
-    healed: &mut Healed,
-    mut early_trims: Vec<EarlyTrimBound>,
-) -> Result<()> {
-    if early_trims.is_empty() {
-        return Ok(());
-    }
-    let early_indices: BTreeSet<usize> = early_trims.iter().map(|t| t.cut_piece_idx).collect();
-    let mut floor_bound = healed
-        .squeezed
-        .iter()
-        .map(|s| s.bound)
-        .chain(healed.collapsed.iter().map(|(_, d)| *d))
-        .chain(healed.folded_hairpins.iter().map(|(_, d)| *d))
-        .chain(
-            healed
-                .cut_pieces
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !early_indices.contains(i))
-                .map(|(_, (_, d))| *d),
-        )
-        .chain(std::iter::once(healed.largest_partial_bound))
-        .fold(0.0_f64, f64::max);
-    early_trims.sort_by(|a, b| b.coarse_bound_3d.total_cmp(&a.coarse_bound_3d));
-    for et in early_trims {
-        k.check_cancelled(OP)?;
-        if et.coarse_bound_3d <= floor_bound {
-            break;
-        }
-        let accept_uv = uv_accept_threshold(et.lip, et.net2, floor_bound);
-        if let Ok(uv_diff) = trim_uv_diff_within(&et.orig_trim, &et.reparamed, accept_uv) {
-            let refined_3d = (et.lip * Ivl::from(uv_diff) + et.net2).hi;
-            if refined_3d.is_finite() {
-                if let Some(slot) = healed.cut_pieces.get_mut(et.cut_piece_idx) {
-                    slot.1 = refined_3d;
-                }
-                floor_bound = floor_bound.max(refined_3d);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Cuts the pieces of no length out of each edge's B-spline or ellipse curve ([`cut_one_piece`])
@@ -4334,19 +4356,6 @@ pub fn cut_degenerate_pieces(
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
     healed: &mut Healed,
-) -> Result<bool> {
-    let mut early_trims = Vec::new();
-    let any = cut_degenerate_pieces_with_early(k, b, env, healed, &mut early_trims)?;
-    refine_early_trim_bounds(k, healed, early_trims)?;
-    Ok(any)
-}
-
-fn cut_degenerate_pieces_with_early(
-    k: &mut Kernel,
-    b: &mut Brep,
-    env: &mut NotifyEnv<'_>,
-    healed: &mut Healed,
-    early_trims: &mut Vec<EarlyTrimBound>,
 ) -> Result<bool> {
     enum EdgeCutPrep {
         Skip,
@@ -4493,7 +4502,7 @@ fn cut_degenerate_pieces_with_early(
             }
         }
     }
-    if clean_degenerate_trims(k, b, healed, early_trims)? {
+    if clean_degenerate_trims(k, b, healed)? {
         any = true;
     }
     Ok(any)
@@ -4513,8 +4522,7 @@ pub fn heal_short_edges_and_slivers(
     env: &mut NotifyEnv<'_>,
 ) -> Result<Healed> {
     let mut healed = Healed::default();
-    let mut early_trims = Vec::new();
-    cut_degenerate_pieces_with_early(k, b, env, &mut healed, &mut early_trims)?;
+    cut_degenerate_pieces(k, b, env, &mut healed)?;
     let targets = squeeze_targets(k, b)?;
     let rounds = p1::faces(b, None)?.len().saturating_add(1);
     for _ in 0..rounds {
@@ -4534,7 +4542,6 @@ pub fn heal_short_edges_and_slivers(
         }
     }
     super::coincident_edges::rebuild_degenerate_trims_on_valid_edges(k, b, env, &mut healed)?;
-    refine_early_trim_bounds(k, &mut healed, early_trims)?;
     let edges = b.edge_list().to_vec();
     let tightened = super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
     (healed.tightened_edges, healed.tightened_vertices) = (tightened.edges, tightened.vertices);
