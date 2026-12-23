@@ -113,11 +113,7 @@ pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SM
 /// The edges whose gaps these are are named in the body's note already (`raised_edges`).
 fn cover_use_ends(brep: &mut Brep, stated: f64) {
     #[cfg(not(target_arch = "wasm32"))]
-    let workers = {
-        let avail = std::thread::available_parallelism().map_or(1, usize::from);
-        let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
-        avail.min(env_cap).min(4)
-    };
+    let workers = solidcore::threads_at_most(4);
     #[cfg(target_arch = "wasm32")]
     let workers = 1usize;
     cover_use_ends_with_workers(brep, stated, workers);
@@ -3209,7 +3205,6 @@ impl<'t> Assembly<'t> {
                 return false;
             }
         }
-        let mut pc_tol_only_changed = false;
         for &(ge, tol, pc_tol, ivl, raised) in &spec.seen_edges {
             let Some(ed) = self.edges.get(ge as usize) else {
                 return false;
@@ -3221,10 +3216,8 @@ impl<'t> Assembly<'t> {
                 if !spec.plane_exact_ok || !ed.pcurve_tolerance.is_finite() || ed.pcurve_tolerance < pc_tol || ed.pcurve_tolerance > MAX_TOLERANCE {
                     return false;
                 }
-                pc_tol_only_changed = true;
             }
         }
-        let _ = pc_tol_only_changed;
         true
     }
 
@@ -3575,7 +3568,9 @@ impl<'t> Assembly<'t> {
     /// Computes `face_pcurves` across all faces, on native targets (`>= 8` faces) beside each
     /// other: each after the faces before it that it shares an edge or vertex with
     /// ([`Self::work_out_in_order`]), and all taken in ascending face order
-    /// ([`Self::take_in_order`]). Provably preserves exact serial state and output bit-for-bit.
+    /// ([`Self::take_in_order`]): a result is taken only where every edge and vertex it read is as
+    /// it read it ([`Self::spec_is_clean`]), and the face is worked out in its turn where not, so
+    /// the state and the output are those of one face after another.
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::type_complexity)]
     fn run_face_pcurves_parallel(&mut self) -> Vec<R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>> {
@@ -3583,9 +3578,7 @@ impl<'t> Assembly<'t> {
         const MOST_WORKERS: usize = 8;
 
         let n = self.faces.len();
-        let avail = std::thread::available_parallelism().map_or(1, usize::from);
-        let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(MOST_WORKERS);
-        let workers = avail.min(env_cap).min(MOST_WORKERS);
+        let workers = solidcore::threads_at_most(MOST_WORKERS);
         // (a token that counts its polls would be counted in another order on several threads)
         let counted = solidcore_ops::cancel::current().is_some_and(|t| t.counts_polls());
         if n < MIN_FACES_FOR_PAR || workers <= 1 || counted {

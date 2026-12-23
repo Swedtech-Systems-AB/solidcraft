@@ -121,7 +121,11 @@ pub fn complete_periodic_seams_noted(
     if targets.is_empty() {
         return Ok((None, None));
     }
+    // The whole record is converted before anything is decided: one that does not convert is
+    // refused here whatever its periodic faces need, also for a fault in another face.
     let mut kernel = solidcore::Kernel::default();
+    let (mut body, order) = to_kernel_enclosing_first(&mut kernel, record, true)
+        .map_err(PeriodicSeamError::Conversion)?;
     if record.faces.len() >= 16 {
         let body_tol = record
             .edges
@@ -198,8 +202,6 @@ pub fn complete_periodic_seams_noted(
             return Ok((None, None));
         }
     }
-    let (mut body, order) = to_kernel_enclosing_first(&mut kernel, record, true)
-        .map_err(PeriodicSeamError::Conversion)?;
     let mut origins: BTreeMap<_, _> = order
         .faces
         .iter()
@@ -967,5 +969,51 @@ impl Converted {
                     .collect()
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{complete_periodic_seams_noted, PeriodicSeamError};
+    use crate::boolean::{boolean, BooleanOp};
+    use crate::{make_box, make_cylinder};
+    use solidcore_record::brep::{Brep, OrientedFace, Shell};
+
+    /// A record whose periodic faces need nothing is given back as it is, and one with a fault in
+    /// another shell is refused, on a body of few faces and on one large enough for its periodic
+    /// faces to be looked at each alone.
+    #[test]
+    fn a_record_that_does_not_convert_is_refused_whatever_its_seams_need() {
+        let pin = make_cylinder([0.0; 3], 2.0, 10.0).unwrap();
+        let mut plate = make_box([0.0; 3], [100.0, 20.0, 10.0]).unwrap();
+        for i in 0..12 {
+            let hole = make_cylinder([6.0 + 8.0 * f64::from(i), 10.0, -1.0], 2.0, 12.0).unwrap();
+            plate = boolean(plate, hole, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        for (body, large) in [(pin, false), (plate, true)] {
+            let record: Brep = body.to_record().unwrap().0;
+            assert_eq!(record.faces.len() >= 16, large);
+            assert!(matches!(
+                complete_periodic_seams_noted(&record),
+                Ok((None, None))
+            ));
+            let mut damaged = record.clone();
+            let shell = damaged.shells.len() as u32;
+            damaged.shells.push(Shell::Faces {
+                faces: vec![OrientedFace {
+                    face: 999,
+                    forward: true,
+                }],
+                wires: Vec::new(),
+            });
+            damaged.regions[0].shells.push(shell);
+            assert!(
+                matches!(
+                    complete_periodic_seams_noted(&damaged),
+                    Err(PeriodicSeamError::Conversion(_))
+                ),
+                "large: {large}"
+            );
+        }
     }
 }

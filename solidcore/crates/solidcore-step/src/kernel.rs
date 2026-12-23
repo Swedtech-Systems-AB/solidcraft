@@ -782,10 +782,10 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
         #[cfg(not(target_arch = "wasm32"))]
         {
             const MIN_FACES_PAR: usize = 64;
-            let avail = std::thread::available_parallelism().map_or(1, usize::from);
-            let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
-            let workers = avail.min(env_cap).min(4);
-            if plans.len() >= MIN_FACES_PAR && workers > 1 {
+            let workers = solidcore::threads_at_most(4);
+            // (a token that counts its polls is polled in plan order, up to the plan that fails)
+            let counted = token.as_ref().is_some_and(solidcore_ops::cancel::CancelToken::counts_polls);
+            if plans.len() >= MIN_FACES_PAR && workers > 1 && !counted {
                 eval_flux_plans_parallel(&plans, workers, eval_plan)
             } else {
                 plans.iter().map(eval_plan).collect()
@@ -1021,10 +1021,10 @@ pub(crate) fn recognise_revolved_bspline(mapped: &Surface) -> Result<Option<(Sur
     Ok(Some((rec, flip)))
 }
 
-/// Evaluates `plans` across up to `workers` `"step-flux"` threads. If any worker returns `None`,
-/// `failed` stops the rest and the function returns `None`. If a worker panics without setting
-/// `failed`, any empty slots it left are re-evaluated on the calling thread before collecting so
-/// the volume estimate is not silently dropped (and a repeating panic unwinds as serially).
+/// Evaluates `plans` across up to `workers` `"step-flux"` threads: the values in plan order, or
+/// `None` where a plan has none. The answers are gone through in plan order, as one after another
+/// would give them: a plan a panicked worker left without one is evaluated again there (and a
+/// panic that repeats unwinds), but not past the first plan that has no value.
 #[cfg(not(target_arch = "wasm32"))]
 fn eval_flux_plans_parallel<T: Sync>(plans: &[T], workers: usize, eval_plan: impl Fn(&T) -> Option<f64> + Sync) -> Option<Vec<f64>> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1053,7 +1053,8 @@ fn eval_flux_plans_parallel<T: Sync>(plans: &[T], workers: usize, eval_plan: imp
         }
         local
     };
-    let mut slots: Vec<Option<f64>> = vec![None; n];
+    // Each plan's answer; `None` where it has none yet.
+    let mut slots: Vec<Option<Option<f64>>> = vec![None; n];
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for _ in 1..workers {
@@ -1061,31 +1062,24 @@ fn eval_flux_plans_parallel<T: Sync>(plans: &[T], workers: usize, eval_plan: imp
                 handles.push(h);
             }
         }
-        for (idx, val) in run_worker() {
+        // (this thread's own panic too: what it had is gone through again in plan order)
+        let own = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker)).unwrap_or_default();
+        for (idx, val) in own {
             if let Some(slot) = slots.get_mut(idx) {
-                *slot = val;
+                *slot = Some(val);
             }
         }
         for h in handles {
             if let Ok(chunk) = h.join() {
                 for (idx, val) in chunk {
                     if let Some(slot) = slots.get_mut(idx) {
-                        *slot = val;
+                        *slot = Some(val);
                     }
                 }
             }
         }
     });
-    if failed.load(Ordering::Relaxed) {
-        None
-    } else {
-        for (plan, slot) in plans.iter().zip(slots.iter_mut()) {
-            if slot.is_none() {
-                *slot = eval_plan(plan);
-            }
-        }
-        slots.into_iter().collect()
-    }
+    plans.iter().zip(slots).map(|(plan, answer)| answer.unwrap_or_else(|| eval_plan(plan))).collect()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1118,5 +1112,48 @@ mod tests {
         // Returning None sets `failed` and still yields None.
         let failed = eval_flux_plans_parallel(&items, 4, |&x| (x != 17).then_some(f64::from(x)));
         assert_eq!(failed, None);
+    }
+
+    /// A plan whose worker panicked comes before one with no value: evaluated again in its turn it
+    /// panics again, as one after another would. After one with no value it is not evaluated again.
+    #[test]
+    fn step_flux_goes_through_its_answers_in_plan_order() {
+        let items: Vec<u32> = (0..64).collect();
+        for (panics_at, none_at) in [(5, 40), (40, 5)] {
+            // Both are met beside each other: neither plan is left before the other was started.
+            let (panicked, none_met) = (AtomicBool::new(false), AtomicBool::new(false));
+            let again = AtomicBool::new(false);
+            let wait_for = |flag: &AtomicBool| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            };
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                eval_flux_plans_parallel(&items, 64, |&x| {
+                    if x == panics_at {
+                        if panicked.swap(true, Ordering::AcqRel) {
+                            again.store(true, Ordering::Release);
+                        } else {
+                            wait_for(&none_met);
+                        }
+                        panic!("simulated plan panic");
+                    }
+                    if x == none_at {
+                        none_met.store(true, Ordering::Release);
+                        wait_for(&panicked);
+                        return None;
+                    }
+                    Some(f64::from(x))
+                })
+            }));
+            assert!(panicked.load(Ordering::Acquire) && none_met.load(Ordering::Acquire));
+            if panics_at < none_at {
+                assert!(ran.is_err(), "the earlier plan's panic unwinds");
+            } else {
+                assert_eq!(ran.expect("the plan with no value comes first"), None);
+                assert!(!again.load(Ordering::Acquire), "a plan past the one with no value was evaluated again");
+            }
+        }
     }
 }

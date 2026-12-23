@@ -470,6 +470,13 @@ pub fn work_out_beside<T: Send>(
     )
 }
 
+/// The threads a caller with threads of its own shares its work over: those this process may use
+/// (`solidcore_par::threads`, the machine's capped by `RAYON_NUM_THREADS`), at most `most`.
+#[must_use]
+pub fn threads_at_most(most: usize) -> usize {
+    solidcore_par::threads().min(most)
+}
+
 /// Whether [`work_out_beside`] works nothing out beside each other for `k`
 /// (as `declines`): a caller asks first, before it lists its items.
 pub fn works_alone(k: &Kernel) -> bool {

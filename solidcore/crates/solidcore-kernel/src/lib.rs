@@ -64,7 +64,9 @@ pub mod query;
 pub mod surface;
 pub mod sweep;
 
-pub use beside::{among_workers, count_apart, work_out_beside, works_alone, Beside};
+pub use beside::{
+    among_workers, count_apart, threads_at_most, work_out_beside, works_alone, Beside,
+};
 pub use error::EntityRef;
 pub use error::Result;
 pub use error::SolidError;

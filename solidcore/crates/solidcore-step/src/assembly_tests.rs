@@ -2989,7 +2989,7 @@ fn parallel_face_pcurves_and_cover_ends_match_serial_with_raised_tolerances() {
 }
 
 #[test]
-fn parallel_face_pcurves_plane_pctol_only_and_multiwave_match_serial() {
+fn parallel_face_pcurves_match_serial_where_only_the_pcurve_tolerance_grows() {
     // 6x6 grid with stated tol = 1e-3 (> pcurve_tolerance 1e-5) so shared edges raise
     // `pcurve_tolerance` without raising `tolerance` (exercises `plane_exact_ok`), plus a
     // second row of faces whose dz exceeds tol/2.5 (raises `tolerance` too).

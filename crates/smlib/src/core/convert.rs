@@ -1055,7 +1055,7 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
     let edge_curve = |i: usize| -> Result<Option<&Curve>> { edge::curve(b, get(&edge_ids, i)?).map_err(sc("SmEdge::GetCurve")) };
     let exports: Vec<EdgeExport> = if can_par && bd.edges.len() >= 64 {
         let chunks = chunk_ranges(bd.edges.len(), 32, 32);
-        if let Some(res) = solidcore_ops::work_out_beside(k, chunks.len(), |wk, ci| {
+        if let Some(res) = flat_chunks_beside(k, chunks.len(), |wk, ci| {
             let &(start, end) = chunks.get(ci).ok_or_else(|| bad("edge chunk index"))?;
             let mut part = Vec::with_capacity(end - start);
             for i in start..end {
@@ -1260,7 +1260,7 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
     };
     if can_par && bd.faces.len() >= 32 {
         let chunks = chunk_ranges(bd.faces.len(), 16, 32);
-        if let Some(res) = solidcore_ops::work_out_beside(k, chunks.len(), |wk, ci| {
+        if let Some(res) = flat_chunks_beside(k, chunks.len(), |wk, ci| {
             let &(start, end) = chunks.get(ci).ok_or_else(|| bad("face chunk index"))?;
             let mut chunk_out = Out::empty();
             let updates = export_face_range(wk, start, end, &mut chunk_out)?;
@@ -1372,7 +1372,7 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
     };
     if can_par && bd.edgeuses.len() >= 128 {
         let chunks = chunk_ranges(bd.edgeuses.len(), 64, 32);
-        if let Some(res) = solidcore_ops::work_out_beside(k, chunks.len(), |wk, ci| {
+        if let Some(res) = flat_chunks_beside(k, chunks.len(), |wk, ci| {
             let &(start, end) = chunks.get(ci).ok_or_else(|| bad("edgeuse chunk index"))?;
             let mut chunk_out = Out::empty();
             export_edgeuse_range(wk, start, end, &mut chunk_out)?;
@@ -1408,7 +1408,7 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
     };
     if can_par && bd.edges.len() >= 64 {
         let chunks = chunk_ranges(bd.edges.len(), 32, 32);
-        if let Some(res) = solidcore_ops::work_out_beside(k, chunks.len(), |wk, ci| {
+        if let Some(res) = flat_chunks_beside(k, chunks.len(), |wk, ci| {
             let &(start, end) = chunks.get(ci).ok_or_else(|| bad("edge chunk index"))?;
             let mut chunk_out = Out::empty();
             export_edge_range(wk, start, end, &mut chunk_out)?;
@@ -1437,6 +1437,22 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
         o.r(VERTEX_TOLERANCE).push(2.0 * zone_tol_with_faces(b, own, brep_tol, &faces)?);
     }
     Ok(o.0)
+}
+
+/// [`solidcore_ops::work_out_beside`] for the flat arrays' stages.
+fn flat_chunks_beside<T: Send>(k: &Kernel, n: usize, work: impl Fn(&Kernel, usize) -> T + Sync) -> Option<Vec<solidcore::Beside<T>>> {
+    let made = solidcore_ops::work_out_beside(k, n, work);
+    #[cfg(test)]
+    if made.is_some() {
+        FLAT_STAGES_SHARED.with(|c| c.set(c.get() + 1));
+    }
+    made
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many stages of a flat conversion this thread shared over the workers.
+    static FLAT_STAGES_SHARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Splits `0..total` into deterministic contiguous chunks for `work_out_beside`, with at least
@@ -3471,7 +3487,27 @@ mod tests {
             };
             body = body.boolean(&piece, crate::BooleanOp::Union).unwrap().unwrap();
         }
-        let par = with_body("FlatFromBrepPar", body.core(), |k, b| Ok(flat_from_brep_with_par(k, b, true))).unwrap().unwrap();
+        // Another test may hold the workers: asked again until every stage was shared, which the
+        // comparison needs. With no worker to share with there is nothing to compare.
+        let shared = || {
+            with_body("FlatFromBrepPar", body.core(), |k, b| {
+                FLAT_STAGES_SHARED.with(|c| c.set(0));
+                let arrays = flat_from_brep_with_par(k, b, true);
+                Ok(arrays.map(|a| (a, FLAT_STAGES_SHARED.with(std::cell::Cell::get), solidcore_ops::works_alone(k))))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let mut attempts = 0;
+        let par = loop {
+            let (arrays, stages, alone) = shared();
+            if stages == 4 || alone {
+                break arrays;
+            }
+            attempts += 1;
+            assert!(attempts < 2_000, "only {stages} of 4 stages were shared over the workers");
+            std::thread::yield_now();
+        };
         let ser = with_body("FlatFromBrepSer", body.core(), |k, b| Ok(flat_from_brep_with_par(k, b, false))).unwrap().unwrap();
         assert_eq!(par.ints, ser.ints);
         assert_eq!(par.reals.len(), ser.reals.len());
