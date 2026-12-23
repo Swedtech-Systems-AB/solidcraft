@@ -119,7 +119,8 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>, ops_was_settled: &
     body.release_kernel_forms_since(before_forms);
     // the healed part keeps the part's sticky veto on regularizing its faces
     let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
-    // The body kept is SMLib's of the healed record, checked once on its own form.
+    // The body kept is SMLib's of the healed record, not the body solidcore-ops checked: it
+    // stands only on its own check.
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "tolerance heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
@@ -193,7 +194,7 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
     if let Some(heal) = crate::validation::tried(body).cusps.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again();
     }
-    let skipped_by_check = own.is_some_and(|check| !has_curve_cusp_failure(check));
+    let skipped_by_check = own.is_some_and(|check| !may_have_curve_cusps(check));
     let mut ops_was_settled = false;
     let healed = if skipped_by_check { Ok(None) } else { curve_cusp_heal_of(body, own, &mut ops_was_settled) };
     // A skip decided on the check given is not the heal's answer: a call given no check runs
@@ -207,23 +208,20 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
     healed
 }
 
-/// Whether `check` reports any defect class that [`heal_curve_cusps`] detects and repairs
+/// Whether `body` may have a defect that [`heal_curve_cusps`] detects and repairs, by its `check`
 /// (`SmBSplineCurve::Test #13` for 2D UV trims or `SmBSplineCurve::Test #14` for 3D edge curves).
-/// Unrecognized test names return `true` conservatively so the healer still inspects the body.
-fn has_curve_cusp_failure(check: &CheckFailure) -> bool {
-    check.tests.iter().any(|t| match kind(&t.name).as_deref() {
-        Some("SmBSplineCurve::Test #13" | "SmBSplineCurve::Test #14") | None => true,
-        Some(_) => false,
-    })
+/// Those tests are of the check's second half, which does not run where its first fails: a check
+/// that names no failure only that half finds rules nothing out, nor does one naming none at all
+/// or an unrecognized test. The healer then inspects the body itself.
+fn may_have_curve_cusps(check: &CheckFailure) -> bool {
+    let first_half = |kind: &str| kind.starts_with("SmBrep::") || kind.starts_with("SmTrimmingTools::");
+    let kinds: Vec<Option<String>> = check.tests.iter().map(|t| kind(&t.name)).collect();
+    let second_half_ran = kinds.iter().flatten().any(|k| !first_half(k));
+    !second_half_ran || kinds.iter().any(|k| matches!(k.as_deref(), Some("SmBSplineCurve::Test #13" | "SmBSplineCurve::Test #14") | None))
 }
 
 /// [`heal_curve_cusps_given_check`], run.
 fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>, ops_was_settled: &mut bool) -> Result<Option<(Body, CurveCuspHeal)>> {
-    if let Some(check) = own
-        && !has_curve_cusp_failure(check)
-    {
-        return Ok(None);
-    }
     let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(None);
@@ -962,11 +960,14 @@ mod tests {
     }
 
     #[test]
-    fn has_curve_cusp_failure_filters_only_non_cusp_known_tests() {
-        assert!(!has_curve_cusp_failure(&failed(&[("SmBrep::Test #59 Tolerance", 4), ("SmEdge::Test #7", 2)])));
-        assert!(has_curve_cusp_failure(&failed(&[("SmBSplineCurve::Test #13", 1)])));
-        assert!(has_curve_cusp_failure(&failed(&[("SmBSplineCurve::Test #14", 3)])));
-        assert!(has_curve_cusp_failure(&failed(&[("Unrecognized check line", 1)])));
+    fn curve_cusps_are_ruled_out_only_by_a_whole_check_without_them() {
+        assert!(!may_have_curve_cusps(&failed(&[("SmBrep::Test #59 Tolerance", 4), ("SmEdge::Test #7", 2)])));
+        assert!(may_have_curve_cusps(&failed(&[("SmBSplineCurve::Test #13", 1)])));
+        assert!(may_have_curve_cusps(&failed(&[("SmBSplineCurve::Test #14", 3)])));
+        assert!(may_have_curve_cusps(&failed(&[("Unrecognized check line", 1)])));
+        // the second half of the check did not run, or nothing says it did
+        assert!(may_have_curve_cusps(&failed(&[])));
+        assert!(may_have_curve_cusps(&failed(&[("SmBrep::Test #61 Edge Geometry", 2), ("SmTrimmingTools::Test #3", 1)])));
     }
 
     #[test]
@@ -1034,7 +1035,7 @@ mod tests {
         r.edges[0].tolerance = 0.25;
         let body = Body::from_record(r).unwrap();
         let own = crate::validation::failing_check(&body).unwrap().into_failure().expect("the inflated tolerance fails the check");
-        assert!(!has_curve_cusp_failure(&own) && !has_periodic_seam_failure(&own), "{own:?}");
+        assert!(!may_have_curve_cusps(&own) && !has_periodic_seam_failure(&own), "{own:?}");
         assert_eq!(crate::validation::decided_on(&body, Some(&own)), crate::validation::decided_on(&body, None));
         assert!(heal_curve_cusps_given_check(&body, Some(&own)).unwrap().is_none());
         assert!(matches!(heal_periodic_seams(&body, Some(&own)), Ok(SeamHealOutcome::Unchanged)));

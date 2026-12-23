@@ -4194,6 +4194,7 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
     for e in p1::edges(b, None)? {
         k.check_cancelled(OP)?;
         for eu in edge::edgeuses(b, e, None, None)? {
+            k.check_cancelled(OP)?;
             let (trim_opt, holder_opt) = eu1::uv_trim_curve(b, eu)?;
             let Some(holder) = holder_opt else {
                 continue;
@@ -4219,7 +4220,9 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
 
     let mut prepped: Vec<TrimCleanupPrep> = Vec::new();
     let b_ref: &Brep = b;
-    crate::beside::work_in_rounds(
+    // (a trim that cannot be prepared fails the clean-up at its own turn, after the trims before
+    // it are installed or refused; a stop ends it at once)
+    let failed = crate::beside::work_in_rounds(
         k,
         holders.len(),
         holders.len() >= 8,
@@ -4230,7 +4233,11 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
             prepare_clean_degenerate_trim(wk, b_ref, e, holder, f)
         },
         |prep| prepped.push(prep),
-    )?;
+    )
+    .err();
+    if let Some(err) = failed.as_ref().filter(|e| e.is_unported_or_cancelled()) {
+        return Err(err.clone());
+    }
 
     for ((e, holder, f), prep) in holders.into_iter().zip(prepped) {
         k.check_cancelled(OP)?;
@@ -4338,7 +4345,7 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                 .push((e, refusal.unwrap_or(Refusal::NotEnclosed)));
         }
     }
-    Ok(any)
+    failed.map_or(Ok(any), Err)
 }
 
 /// Cuts the pieces of no length out of each edge's B-spline or ellipse curve ([`cut_one_piece`])

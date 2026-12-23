@@ -262,6 +262,78 @@ fn heal_item(jobs: &[Job], outcomes: &[Outcome], item: u64, of: &[usize], heals:
     ItemHeal { bodies, rechecked, note: Some((IssueKind::Repaired, format!("{}: {note}", first.label))), stopped: false }
 }
 
+/// The items to heal, heaviest first so that large parts start at once beside small ones, with at
+/// most [`HealQueue::MOST_HEAVY`] heavy ones (of [`HealQueue::HEAVY_FACES`] faces or more) in
+/// work: each holds full healing clones in memory, and shares its own work over the cores. A
+/// worker that finds the heavy ones at their limit takes the next lighter item, and waits only
+/// where none is left.
+struct HealQueue {
+    state: Mutex<HealTurns>,
+    heavy_done: Condvar,
+}
+
+/// What a [`HealQueue`] has left, each list heaviest first, and the heavy items in work.
+struct HealTurns {
+    heavy: std::collections::VecDeque<usize>,
+    light: std::collections::VecDeque<usize>,
+    heavy_in_work: usize,
+}
+
+/// An item taken from a [`HealQueue`]; dropped when it is done, also by a panic.
+struct TakenHeal<'a> {
+    idx: usize,
+    heavy_of: Option<&'a HealQueue>,
+}
+
+impl HealQueue {
+    const HEAVY_FACES: usize = 500;
+    const MOST_HEAVY: usize = 2;
+
+    /// The items `0..n`, `faces` telling each one's face count.
+    fn of(n: usize, faces: impl Fn(usize) -> usize) -> Self {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(faces(i)), i));
+        let (heavy, light) = order.into_iter().partition(|&i| faces(i) >= Self::HEAVY_FACES);
+        HealQueue { state: Mutex::new(HealTurns { heavy, light, heavy_in_work: 0 }), heavy_done: Condvar::new() }
+    }
+
+    /// The next item that may start now, `None` where only heavy ones over the limit are left.
+    fn startable<'a>(&'a self, turns: &mut HealTurns) -> Option<TakenHeal<'a>> {
+        if turns.heavy_in_work < Self::MOST_HEAVY
+            && let Some(idx) = turns.heavy.pop_front()
+        {
+            turns.heavy_in_work += 1;
+            return Some(TakenHeal { idx, heavy_of: Some(self) });
+        }
+        turns.light.pop_front().map(|idx| TakenHeal { idx, heavy_of: None })
+    }
+
+    /// The next item, once one may start; `None` when every item was taken.
+    fn take(&self) -> Option<TakenHeal<'_>> {
+        let mut turns = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(taken) = self.startable(&mut turns) {
+                return Some(taken);
+            }
+            if turns.heavy.is_empty() {
+                return None;
+            }
+            turns = self.heavy_done.wait(turns).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for TakenHeal<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.heavy_of {
+            let mut turns = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+            turns.heavy_in_work = turns.heavy_in_work.saturating_sub(1);
+            drop(turns);
+            queue.heavy_done.notify_all();
+        }
+    }
+}
+
 /// Heal the parts `outcomes` fail on ([`heal_item`]), on up to `workers` threads: the outcomes
 /// checked again on the healed parts, the notes to say before each item's issues, the heals,
 /// and whether a token stopped it.
@@ -282,48 +354,21 @@ fn heal_parts(
     let done: Vec<ItemHeal> = {
         let outcomes: &[Outcome] = outcomes;
         let face_count_of = |idx: usize| items.get(idx).and_then(|(_, of)| of.first()).and_then(|&j| jobs.get(j)).map_or(0, |j| j.body.face_count());
-        // Dispatch heaviest bodies first (LPT) so large parts start immediately alongside small
-        // ones, while capping simultaneous heavy heals (>= 500 faces) to at most 2 so multi-part
-        // imports with many large failing bodies never hold 3-4 full healing clones in RAM at once
-        // (inner `beside::work_beside` keeps remaining cores busy). Results are placed back in
-        // original `items` order for deterministic output.
-        const HEAVY_HEAL_FACES: usize = 500;
-        const MAX_CONCURRENT_HEAVY_HEALS: usize = 2;
-        let mut order: Vec<usize> = (0..items.len()).collect();
-        order.sort_by(|&a, &b| face_count_of(b).cmp(&face_count_of(a)).then(a.cmp(&b)));
-        let heavy_gate = (Mutex::new(0usize), Condvar::new());
-        struct HeavyPermit<'a>(&'a (Mutex<usize>, Condvar));
-        impl Drop for HeavyPermit<'_> {
-            fn drop(&mut self) {
-                let mut active = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-                *active = active.saturating_sub(1);
-                self.0.1.notify_one();
-            }
-        }
-        let ran = crate::par::map_on_threads(&order, workers.max(1), |&idx| {
-            let Some((item, of)) = items.get(idx) else {
-                return ItemHeal::default();
-            };
-            let _heavy_permit = if face_count_of(idx) >= HEAVY_HEAL_FACES {
-                let mut active = heavy_gate.0.lock().unwrap_or_else(PoisonError::into_inner);
-                while *active >= MAX_CONCURRENT_HEAVY_HEALS {
-                    active = heavy_gate.1.wait(active).unwrap_or_else(PoisonError::into_inner);
-                }
-                *active += 1;
-                Some(HeavyPermit(&heavy_gate))
-            } else {
-                None
-            };
+        let queue = HealQueue::of(items.len(), face_count_of);
+        let turns: Vec<usize> = (0..items.len()).collect();
+        let ran = crate::par::map_on_threads(&turns, workers.max(1), |_| {
+            let taken = queue.take()?;
+            let (item, of) = items.get(taken.idx)?;
             let done = heal_item(jobs, outcomes, *item, of, heals);
             if let Some(progress) = progress {
                 progress.item_finished();
             }
-            done
+            Some((taken.idx, done))
         });
         let mut ordered: Vec<Option<ItemHeal>> = (0..items.len()).map(|_| None).collect();
-        for (idx, res) in order.into_iter().zip(ran) {
+        for (idx, healed) in ran.into_iter().flatten().flatten() {
             if let Some(slot) = ordered.get_mut(idx) {
-                *slot = res;
+                *slot = Some(healed);
             }
         }
         ordered
@@ -932,5 +977,28 @@ mod tests {
         cancelled_run.cancel();
         end_cancelled(Vec::new());
         assert_eq!(cancelled_run.wait_until(|| false), ImportCheckWait::Cancelled);
+    }
+
+    /// Two heavy parts are healed at a time and a third waits, while the lighter parts behind it
+    /// go on; it starts when one of the two is done, also by a panic.
+    #[test]
+    fn a_heavy_heal_that_waits_lets_the_lighter_ones_pass() {
+        let faces = [900, 12, 700, 600, 40];
+        let queue = HealQueue::of(faces.len(), |i| faces[i]);
+        let first = queue.take().unwrap();
+        let second = queue.take().unwrap();
+        assert_eq!([first.idx, second.idx], [0, 2], "the heaviest first");
+        let light = [queue.take().unwrap(), queue.take().unwrap()];
+        assert_eq!(light.each_ref().map(|t| t.idx), [4, 1], "the third heavy part holds nobody up");
+        assert!(queue.startable(&mut queue.state.lock().unwrap()).is_none());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _second = second;
+            panic!("the heal failed in the kernel")
+        }));
+        assert!(panicked.is_err());
+        let third = queue.take().unwrap();
+        assert_eq!(third.idx, 3);
+        drop((first, light, third));
+        assert!(queue.take().is_none());
     }
 }

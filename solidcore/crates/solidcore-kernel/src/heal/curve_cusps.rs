@@ -160,11 +160,21 @@ impl CurveCuspHealed {
 /// Fast read-only pre-scan matching [`heal_curve_cusps`]' exact entry predicates: returns `true`
 /// iff `b` has at least one 3D B-spline edge failing `SmBSplineCurve::Test #14` or at least one
 /// 2D B-spline UV trim failing `SmBSplineCurve::Test #13`. Runs in parallel on `&Brep` via
-/// [`crate::beside::work_beside`] so clean bodies skip copying `b` completely.
+/// [`crate::beside::work_beside`] so clean bodies skip copying `b` completely. Where the kernel's
+/// work is counted or to stop ([`Kernel::counts_work`]) it is `true` unscanned: the heal then
+/// makes its own scan, and spends and polls what it always did.
 ///
 /// # Errors
 /// Cancellation and arena/geometry evaluation failures.
-pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
+pub fn has_any_curve_cusp(k: &Kernel, b: &Brep) -> Result<bool> {
+    if k.counts_work() {
+        return Ok(true);
+    }
+    scan_for_cusps(k, b)
+}
+
+/// The scan of [`has_any_curve_cusp`].
+fn scan_for_cusps(k: &Kernel, b: &Brep) -> Result<bool> {
     enum ScanStop {
         Found,
         Err(crate::SolidError),
@@ -217,34 +227,10 @@ pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
         Err(ScanStop::Err(err)) => return Err(err),
     }
 
-    let faces = p1::faces(b, None)?;
+    // The trims to check, in the walk's order, up to the first the body does not hold: that
+    // failure comes after what the trims before it show, as in a walk that checks as it goes.
     let mut trim_work: Vec<(FaceId, EdgeuseId, EdgeId)> = Vec::new();
-    let mut visited_holders = BTreeSet::new();
-    for f in faces {
-        if b.face(f)?.surface.is_none() {
-            continue;
-        }
-        for l in face2::loops(b, f, false, None)? {
-            for eu in lu1::loop_edgeuses(b, l)? {
-                let (trim_opt, holder_opt) = eu1::uv_trim_curve(b, eu)?;
-                let Some(holder) = holder_opt else {
-                    continue;
-                };
-                if !visited_holders.insert(holder) {
-                    continue;
-                }
-                let Some(orig_trim) = trim_opt else {
-                    continue;
-                };
-                if !matches!(orig_trim.kind(), CurveKind::BSpline(bs) if bs.dim() == 2) {
-                    continue;
-                }
-                if let Some(e) = eu1::edge(b, holder)? {
-                    trim_work.push((f, holder, e));
-                }
-            }
-        }
-    }
+    let unreadable = list_spline_trims(k, b, &mut trim_work).err();
     let check_trim = |wk: &Kernel, f: FaceId, holder: EdgeuseId, e: EdgeId| -> Result<bool> {
         let Some(surface) = b
             .face(f)?
@@ -288,10 +274,42 @@ pub fn has_any_curve_cusp(k: &mut Kernel, b: &Brep) -> Result<bool> {
         },
         |()| {},
     ) {
-        Ok(()) => Ok(false),
+        Ok(()) => unreadable.map_or(Ok(false), Err),
         Err(ScanStop::Found) => Ok(true),
         Err(ScanStop::Err(err)) => Err(err),
     }
+}
+
+/// Lists into `out` the edge uses holding a 2D B-spline trim, each once, with their face and edge.
+fn list_spline_trims(
+    k: &Kernel,
+    b: &Brep,
+    out: &mut Vec<(FaceId, EdgeuseId, EdgeId)>,
+) -> Result<()> {
+    let mut visited_holders = BTreeSet::new();
+    for f in p1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        if b.face(f)?.surface.is_none() {
+            continue;
+        }
+        for l in face2::loops(b, f, false, None)? {
+            for eu in lu1::loop_edgeuses(b, l)? {
+                let (trim_opt, holder_opt) = eu1::uv_trim_curve(b, eu)?;
+                let (Some(holder), Some(trim)) = (holder_opt, trim_opt) else {
+                    continue;
+                };
+                if !visited_holders.insert(holder)
+                    || !matches!(trim.kind(), CurveKind::BSpline(bs) if bs.dim() == 2)
+                {
+                    continue;
+                }
+                if let Some(e) = eu1::edge(b, holder)? {
+                    out.push((f, holder, e));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Heals `SmBSplineCurve::Test #14` (3D edge curves) and `SmBSplineCurve::Test #13` (2D UV trim
@@ -2958,7 +2976,7 @@ mod tests {
         let mut clean =
             crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0)
                 .unwrap();
-        assert!(!has_any_curve_cusp(&mut k, &clean).unwrap());
+        assert!(!has_any_curve_cusp(&k, &clean).unwrap());
         let mut records = crate::topology::topology::NotifyRecords::new();
         let mut attributes = crate::geom::attribute::AttributeStore::default();
         let key_of = |_: crate::error::EntityRef| crate::geom::object::ObjectRef {
@@ -2992,7 +3010,7 @@ mod tests {
         clean.edge_mut(e0).unwrap().curve =
             Some(Curve::from(BSplineCurve::from_nurb(cusp_nurb, 3, false)));
         clean.edge_mut(e0).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
-        assert!(has_any_curve_cusp(&mut k, &clean).unwrap());
+        assert!(has_any_curve_cusp(&k, &clean).unwrap());
     }
 
     /// A quadratic Bezier through `pts` in `dim` dimensions (2: a UV trim).
@@ -3093,16 +3111,56 @@ mod tests {
         ] {
             let (mut k, b) = body();
             k.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
-            assert_eq!(has_any_curve_cusp(&mut k, &b), Ok(true), "serial");
+            assert_eq!(has_any_curve_cusp(&k, &b), Ok(true), "left to the heal");
+            assert_eq!(scan_for_cusps(&k, &b), Ok(true), "serial");
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(1)
                 .build()
                 .unwrap();
             let beside = pool.install(|| {
-                let (mut k, b) = body();
-                has_any_curve_cusp(&mut k, &b)
+                let (k, b) = body();
+                has_any_curve_cusp(&k, &b)
             });
             assert_eq!(beside, Ok(true), "beside each other");
         }
+    }
+
+    /// A trim the body does not hold, listed after a cusped one, does not hide the cusp; one
+    /// alone is the scan's error. A scan asked to stop stops, also on a body with no spline.
+    #[test]
+    fn a_later_unreadable_loop_does_not_hide_an_earlier_cusp() {
+        let (k, mut b) = cusp_then_unreadable_trim();
+        let last = *p1::faces(&b, None).unwrap().last().unwrap();
+        let l = face2::loops(&b, last, false, None).unwrap()[0];
+        let eu = lu1::loop_edgeuses(&b, l).unwrap()[0];
+        b.edgeuse_mut(eu).unwrap().ccw = Some(EdgeuseId::from_index(1 << 20));
+        assert!(list_spline_trims(&k, &b, &mut Vec::new()).is_err());
+        assert_eq!(scan_for_cusps(&k, &b), Ok(true));
+
+        let mut k = Kernel::default();
+        let plain =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0)
+                .unwrap();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        assert!(scan_for_cusps(&k, &plain).unwrap_err().is_cancelled());
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let key_of = |_: crate::error::EntityRef| crate::geom::object::ObjectRef {
+            type_code: edge::TYPE,
+            key: crate::geom::attribute::ObjectKey(0),
+        };
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        assert!(has_any_curve_cusp(&k, &plain).unwrap(), "left to the heal");
+        let mut plain = plain;
+        assert!(heal_curve_cusps(&mut k, &mut plain, &mut env)
+            .unwrap_err()
+            .is_cancelled());
     }
 }
