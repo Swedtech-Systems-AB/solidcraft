@@ -2745,7 +2745,9 @@ mod tests {
     }
 
     fn problem_dirs(k: &Kernel, b: &Brep, f: FaceId) -> Option<SurfParamType> {
-        face_seam_problem_dirs(k, b, f, &mut CurveOnClassifyCache::default(), &mut None).unwrap()
+        // (asked of a copy: the answer's trials are put back, on a B-rep they may write)
+        let mut b = b.clone_standing_for_self().unwrap();
+        face_seam_problem_dirs(k, &mut b, f, &mut CurveOnClassifyCache::default()).unwrap()
     }
 
     /// The patch's U seam is repaired before its V seam is refused, and nothing of the U repair

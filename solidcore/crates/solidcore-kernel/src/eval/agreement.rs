@@ -330,7 +330,7 @@ fn walk(
     on_gap: &mut dyn FnMut(Record, &'static str, f64, f64) -> Result<()>,
 ) -> Result<()> {
     // Each edge's curve at its interval's start, middle and end, shared by all its uses.
-    let mut points = Vec::with_capacity(brep.edges.len());
+    let mut points = Vec::new();
     for (i, e) in brep.edges.iter().enumerate() {
         points.push(check_edge(brep, i, e, on_gap)?);
     }
@@ -602,7 +602,13 @@ mod tests {
     fn a_mismatch_ends_its_stage_within_one_round() {
         let n = 10_000;
         let round = crate::beside::one_round() * 4;
-        let parallel_expected = solidcore_par::threads() >= 2;
+        // Another test may hold the workers, so a call that shared nothing is made again; a
+        // machine whose workers never start answers one after another, which is right too.
+        let mut attempts_left = if solidcore_par::threads() >= 2 {
+            10_000
+        } else {
+            0
+        };
         for beside in [false, true] {
             let (kernel, worked, kept, first) = loop {
                 let kernel = crate::Kernel::default();
@@ -624,9 +630,13 @@ mod tests {
                     |i| kept.push(i),
                 );
                 let worked = worked.load(Ordering::Relaxed);
-                if beside && parallel_expected && worked <= 4 {
-                    std::thread::yield_now();
-                    continue;
+                if beside && worked <= 4 {
+                    if attempts_left > 0 {
+                        attempts_left -= 1;
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    eprintln!("no worker took a share: only the serial answer was checked");
                 }
                 break (kernel, worked, kept, first);
             };

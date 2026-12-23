@@ -50,10 +50,10 @@ use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::{ders_basis_into, knot, span, Nurbs, MAX_STACK_DEG};
-use crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice;
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice;
 use crate::surface::surface::Surface;
 use crate::Result;
 
@@ -177,7 +177,12 @@ pub(super) fn with_ders_basis_ivl<R>(
     d: usize,
     visit: impl FnOnce(&[Ivl], usize) -> R,
 ) -> R {
-    with_basis_table(p, d, |table| ders_basis_ivl_into_slice(u, k, p, x, d, table), visit)
+    with_basis_table(
+        p,
+        d,
+        |table| ders_basis_ivl_into_slice(u, k, p, x, d, table),
+        visit,
+    )
 }
 
 /// Evaluates `ders_basis_into` into a stack buffer for `p <= MAX_STACK_DEG && d <= MAX_STACK_DEG`

@@ -1860,7 +1860,6 @@ pub(crate) enum Screened {
     /// somewhere, and may be farther elsewhere. Never a bound on the whole range.
     Beyond(f64),
 }
-}
 
 /// Bounds both directed curve gaps under the stated endpoint correspondence.
 pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
@@ -2227,7 +2226,16 @@ mod tests {
     ) -> (f64, usize) {
         let (ar, br) = (checked_range(a).unwrap(), checked_range(b).unwrap());
         let all = f64::NEG_INFINITY;
-        let (bound, cells) = upper(centred(first, a, ar, second, b, br, (halving, all), f64::INFINITY));
+        let (bound, cells) = upper(centred(
+            first,
+            a,
+            ar,
+            second,
+            b,
+            br,
+            (halving, all),
+            f64::INFINITY,
+        ));
         if halving == Halving::StopsAtRounding {
             let through = curves(first, a, second, b).unwrap();
             assert_eq!(bound.to_bits(), through.to_bits(), "{a:?} {b:?}");
@@ -3480,8 +3488,7 @@ mod tests {
         assert!(lb > 2.5 && lb <= ub, "lb={lb} ub={ub}");
         // A pair past the threshold is rejected with a lower bound; one within it has the bound
         // `curves` gives.
-        let Screened::Beyond(rej) =
-            curves_screened(&c1, [2.0, 3.0], &c2, [2.0, 3.0], 1.0).unwrap()
+        let Screened::Beyond(rej) = curves_screened(&c1, [2.0, 3.0], &c2, [2.0, 3.0], 1.0).unwrap()
         else {
             panic!("not rejected");
         };

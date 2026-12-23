@@ -18457,7 +18457,14 @@ mod tests {
                 .unwrap()
                 .map(f64::to_bits)
         };
-        let caps = [None, Some(1e-5), Some(7e-5), Some(2e-4), Some(1e-3), Some(0.5)];
+        let caps = [
+            None,
+            Some(1e-5),
+            Some(7e-5),
+            Some(2e-4),
+            Some(1e-3),
+            Some(0.5),
+        ];
         let fresh = caps.map(|cap| ask(&Kernel::default(), cap));
         for _ in 0..2 {
             for (cap, want) in caps.iter().zip(fresh) {
@@ -18476,7 +18483,8 @@ mod tests {
     #[test]
     fn a_kept_gap_spends_the_polls_and_fuel_of_working_it_out() {
         use crate::kernel::CancelToken;
-        type Ask<'a> = Box<dyn Fn(&Kernel) -> std::result::Result<String, crate::error::ErrorKind> + 'a>;
+        type Ask<'a> =
+            Box<dyn Fn(&Kernel) -> std::result::Result<String, crate::error::ErrorKind> + 'a>;
         let mut warm = Kernel::default();
         let (b, top, line) = lifted_diagonal_over_a_box_top(&mut warm);
         let range = [0.0, 1.0];

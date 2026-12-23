@@ -1773,8 +1773,10 @@ mod width_tests {
         let mut reference = b.clone_standing_for_self_keeping_definitions().unwrap();
         for t in [WidthTarget::Edge(e), WidthTarget::Vertex(v)] {
             let expected =
-                try_non_regressing_local(&mut k, &mut reference, &index, &[], &[], |b| t.set(b, 0.125))
-                    .unwrap();
+                try_non_regressing_local(&mut k, &mut reference, &index, &[], &[], |b| {
+                    t.set(b, 0.125)
+                })
+                .unwrap();
             assert!(expected);
             assert!(try_width(&mut k, &mut b, &index, &[], &[], t, 0.125).unwrap());
         }
@@ -1798,7 +1800,16 @@ mod width_tests {
             .unwrap()
             .vertexuses
             .push(VertexuseId::from_index(100000));
-        assert!(!try_width(&mut k, &mut b, &index, &[], &[], WidthTarget::Vertex(v), 0.25).unwrap());
+        assert!(!try_width(
+            &mut k,
+            &mut b,
+            &index,
+            &[],
+            &[],
+            WidthTarget::Vertex(v),
+            0.25
+        )
+        .unwrap());
         assert_eq!(b.vertex(v).unwrap().tolerance, 0.125);
         assert_eq!(uses(&b), before);
     }
@@ -3592,13 +3603,7 @@ fn prepare_clean_ellipse_edge(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Ellipse
     let mut rejected = false;
     for new_range in orientations {
         let reject = certified_moved.map_or(tol, |prev| prev.min(tol));
-        match bounds::curves_screened(
-            &old_c,
-            [ivl.min(), ivl.max()],
-            &new_c,
-            new_range,
-            reject,
-        ) {
+        match bounds::curves_screened(&old_c, [ivl.min(), ivl.max()], &new_c, new_range, reject) {
             Ok(bounds::Screened::Upper(d)) if d.is_finite() => {
                 certified_moved = Some(certified_moved.map_or(d, |prev| prev.min(d)));
             }
@@ -3917,13 +3922,8 @@ fn trim_uv_diff_within(
         };
         if ta < tb {
             // (nor below the largest gap so far: the bound is the largest of the pieces')
-            let d = bounds::curves_within(
-                &orig_c,
-                [ta, tb],
-                &rep_c,
-                [ta, tb],
-                enough.max(max_diff),
-            )?;
+            let d =
+                bounds::curves_within(&orig_c, [ta, tb], &rep_c, [ta, tb], enough.max(max_diff))?;
             max_diff = max_diff.max(d);
         }
     }
@@ -4029,7 +4029,8 @@ pub(crate) fn prepare_direct_trim_cleanup(
                         let target_3d = GAP_SHARE * edge_tol;
                         let net2 = Ivl::from(2.0) * Ivl::from(net_eps2);
                         // the whole trim's bound, also where it refuses: the refusal names it
-                        let uv_diff_res = trim_uv_diff_within(orig_trim, &reparamed, CLEANED_ENOUGH * uv_budget);
+                        let uv_diff_res =
+                            trim_uv_diff_within(orig_trim, &reparamed, CLEANED_ENOUGH * uv_budget);
                         if let Ok(uv_diff) = uv_diff_res {
                             let bound_3d = (lip * Ivl::from(uv_diff) + net2).hi;
                             if bound_3d.is_finite() && within(bound_3d, target_3d) {
@@ -4186,11 +4187,7 @@ fn prepare_clean_degenerate_trim(
     }
 }
 
-fn clean_degenerate_trims(
-    k: &mut Kernel,
-    b: &mut Brep,
-    healed: &mut Healed,
-) -> Result<bool> {
+fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> Result<bool> {
     let mut any = false;
     let mut seen_holders: BTreeSet<EdgeuseId> = BTreeSet::new();
     let mut holders: Vec<(EdgeId, EdgeuseId, FaceId)> = Vec::new();

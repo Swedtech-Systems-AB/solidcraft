@@ -1751,7 +1751,9 @@ mod tests {
         let (f, g) = (b.face_list()[0], b.face_list()[1]);
         let has_trims = |x: FaceId| x != f && x != g;
         let mut first = Stars::of(&b, salt, 2, has_trims);
-        assert!([f, g].iter().all(|x| first.faces.iter().any(|(y, _)| x == y)));
+        assert!([f, g]
+            .iter()
+            .all(|x| first.faces.iter().any(|(y, _)| x == y)));
         first.completed_walk = true;
         first.completed_tolerances = true;
         first.dirty_faces.insert(f);

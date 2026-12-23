@@ -4656,7 +4656,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 new_face,
                 &new_domain,
             )?;
-            moved_any_ed |= self.assign_split_edge(brep, which, ed, old_face, new_face, which_face)?;
+            moved_any_ed |=
+                self.assign_split_edge(brep, which, ed, old_face, new_face, which_face)?;
         }
 
         if !ambiguous.is_empty() {
@@ -4677,7 +4678,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         &new_domain,
                     )?,
                 };
-                moved_any_ed |= self.assign_split_edge(brep, which, ed, old_face, new_face, side)?;
+                moved_any_ed |=
+                    self.assign_split_edge(brep, which, ed, old_face, new_face, side)?;
             }
         }
         if moved_any_ed {
