@@ -15,8 +15,11 @@
 use std::collections::BTreeMap;
 
 use super::{base, class, seams, Cx, NetGapCache};
+use crate::curve::curve::CurveKind;
 use crate::error::{EntityRef, Result};
 use crate::kernel::Kernel;
+use crate::surface::surface::SurfaceKind;
+use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{vertexuse as tvu, Brep, VertexId, VertexuseId, VertexuseOwner};
 
 /// Precomputed read-only geometric vertex checks, run in parallel across dirty vertices on
@@ -61,6 +64,10 @@ pub(super) fn precompute_vertices_readonly(
             if let Ok(rec) = b.vertex(v) {
                 let mut points = tvu::UvPoints::default();
                 for &vu in &rec.vertexuses {
+                    if planar_vertexuse_cannot_miss_seam(wk, b, vu).unwrap_or(false) {
+                        missing_seam.insert(vu, false);
+                        continue;
+                    }
                     if let Ok(Some(m)) =
                         tvu::is_sector_missing_seam_read_only_with(wk, b, vu, true, &mut points)
                     {
@@ -174,6 +181,77 @@ pub(super) fn vertex(
     Ok(rtn)
 }
 
+/// Not upstream (under `Kernel::memoize_curve_caches`): proves Vertexuse Test 5
+/// (`is_sector_missing_seam_with` -> `false`) without computing the UV sector when `vu`
+/// lies on a `Plane` face (`Plane::is_on_seam` is unconditionally `(false, Neither)`),
+/// every topology link that `compute_uv_sector_with` requires is intact, both incident
+/// edges carry finite analytic curves (`Line` or `Ellipse`), and all incident UV trims
+/// already exist (so `ok_to_make = true` has no trim-building side effect).
+fn planar_vertexuse_cannot_miss_seam(k: &Kernel, b: &Brep, vu: VertexuseId) -> Result<bool> {
+    if !k.memoize_curve_caches {
+        return Ok(false);
+    }
+    let VertexuseOwner::Edgeuse(Some(beg)) = b.vertexuse(vu)?.owner else {
+        return Ok(false);
+    };
+    let Some(fu) = tvu::faceuse(b, vu)? else {
+        return Ok(false);
+    };
+    let Some(f) = b.faceuse(fu)?.face else {
+        return Ok(false);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    let Some(v) = tvu::vertex(b, vu)? else {
+        return Ok(false);
+    };
+    if tvu::loopuse(b, vu)?.is_none() {
+        return Ok(false);
+    }
+    let Some(end) = eu1::corner_mate_edgeuse(b, beg, Some(v))? else {
+        return Ok(false);
+    };
+    let Some(m) = eu1::mate(b, end)? else {
+        return Ok(false);
+    };
+    let Some(end_vu) = b.edgeuse(m)?.vertexuse else {
+        return Ok(false);
+    };
+    let VertexuseOwner::Edgeuse(Some(end_eu)) = b.vertexuse(end_vu)?.owner else {
+        return Ok(false);
+    };
+    let (Some(beg_cw), Some(end_cw)) = (b.edgeuse(beg)?.cw, b.edgeuse(end_eu)?.cw) else {
+        return Ok(false);
+    };
+    if eu1::uv_trim_curve(b, beg)?.0.is_none()
+        || eu1::uv_trim_curve(b, beg_cw)?.0.is_none()
+        || eu1::uv_trim_curve(b, end_eu)?.0.is_none()
+        || eu1::uv_trim_curve(b, end_cw)?.0.is_none()
+    {
+        return Ok(false);
+    }
+    let (Some(beg_edge), Some(end_edge)) = (b.edgeuse(beg)?.edge, b.edgeuse(end)?.edge) else {
+        return Ok(false);
+    };
+    for e in [beg_edge, end_edge] {
+        let edge = b.edge(e)?;
+        if !(edge.interval.min().is_finite() && edge.interval.max().is_finite()) {
+            return Ok(false);
+        }
+        let Some(curve) = edge.curve.as_ref() else {
+            return Ok(false);
+        };
+        if !matches!(curve.kind(), CurveKind::Line(_) | CurveKind::Ellipse(_)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// `SmVertexuse::AssertValid(SM_NO_WALK)`.
 fn vertexuse(
     k: &mut Kernel,
@@ -213,7 +291,8 @@ fn vertexuse(
     } else if let Some(m) = pre_missing {
         m
     } else {
-        tvu::is_sector_missing_seam_with(k, b, vu, true, points)?.missing
+        !planar_vertexuse_cannot_miss_seam(k, b, vu)?
+            && tvu::is_sector_missing_seam_with(k, b, vu, true, points)?.missing
     };
     rtn &= cx
         .rep

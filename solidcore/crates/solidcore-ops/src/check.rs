@@ -121,8 +121,9 @@ impl crate::session::Answer for std::result::Result<BrepCheck, Refusal> {
 }
 
 impl Body {
-    /// Runs the kernel's validity check at `level`, on a copy of the body (the check takes the
-    /// kernel's `&mut Brep`; a panic in it leaves the body as it was). A body that fails it is
+    /// Runs the kernel's validity check at `level` on the body's own B-rep and puts back what the
+    /// check wrote there (the check takes the kernel's `&mut Brep`; a panic in it leaves the body
+    /// as it was). A body that fails it is
     /// still `Ok`, with the failures in the report; `Err` means the check could not run.
     ///
     /// # Errors

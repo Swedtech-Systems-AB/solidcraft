@@ -934,18 +934,26 @@ mod tests {
         assert!(check_value(&serde_json::json!({ "x": 1e13 })).is_err());
     }
 
+    /// The borrowed body's bytes are those of the owned one written through a JSON value, which
+    /// goes by neither the borrowed view nor the writer's reordering of an object's entries: a
+    /// field left out, renamed or out of order differs. A file cut short anywhere is refused.
     #[test]
-    fn encode_ref_is_byte_identical_to_encode() {
-        let saved = point();
-        let owned_bytes = encode(&saved).unwrap();
-        let ref_bytes = encode_ref(&SavedRef {
-            solid: &saved.solid,
-            metadata: &saved.metadata,
-            runtime: &saved.runtime,
-        })
-        .unwrap();
-        assert_eq!(ref_bytes, owned_bytes);
-        let decoded = decode(&ref_bytes).unwrap();
-        assert_eq!(encode(&decoded).unwrap(), owned_bytes);
+    fn encode_ref_writes_the_owned_body_as_a_value_is_written() {
+        for saved in [point(), sheet()] {
+            let mut through_a_value = MAGIC.to_vec();
+            write_value(&serde_json::to_value(&saved).unwrap(), &mut through_a_value).unwrap();
+            let bytes = encode_ref(&SavedRef {
+                solid: &saved.solid,
+                metadata: &saved.metadata,
+                runtime: &saved.runtime,
+            })
+            .unwrap();
+            assert_eq!(bytes, through_a_value);
+            assert_eq!(encode(&saved).unwrap(), bytes);
+            assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(), bytes);
+            for cut in 0..bytes.len() {
+                assert!(decode(&bytes[..cut]).is_err(), "cut at {cut}");
+            }
+        }
     }
 }

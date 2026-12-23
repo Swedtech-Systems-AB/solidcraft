@@ -27,6 +27,7 @@ use solidcore::heal::bad_gaps::{heal_bad_gaps, BadGapHealed, GapRefusal};
 use solidcore::heal::curve_cusps::{
     has_any_curve_cusp, heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed, CuspRefusal,
 };
+use solidcore::heal::face_loops::{heal_face_loops as core_heal_face_loops, LoopRefusal};
 use solidcore::heal::periodic_seams::{
     heal_periodic_seams as core_heal_periodic_seams, PeriodicSeamHealed, SeamHealKind, SeamRefusal,
 };
@@ -271,13 +272,27 @@ fn is_face_order_of(body: &Body, order: &Order) -> bool {
 }
 
 /// A healed candidate already converted to its canonical [`Record`] with its transient
-/// `solidcore-ops` [`Body`] dropped, ready for the caller to release input kernel forms and
-/// run the single authoritative check on the canonical imported body.
+/// `solidcore-ops` [`Body`] dropped: that body passed the heal's own check, and the caller,
+/// which releases its input's kernel forms, checks the body it imports from the record.
 pub struct PreparedHeal {
     /// The healed body's canonical schema 4 record.
     pub record: Record,
     /// For each face of `record`, the index of the input face it came from.
     pub face_source: Vec<usize>,
+}
+
+impl From<HealedBody> for PreparedHeal {
+    fn from(healed: HealedBody) -> Self {
+        let HealedBody {
+            body: _,
+            record,
+            face_source,
+        } = healed;
+        Self {
+            record,
+            face_source,
+        }
+    }
 }
 
 /// `body` (its record faces in `order`, as [`Body::from_record`] gives it) healed of its
@@ -459,10 +474,8 @@ pub fn heal_tolerance_defects(
     ))
 }
 
-/// Runs [`heal_tolerance_defects`] up through `to_record` and tolerance-growth verification,
-/// dropping the transient candidate `Body` before returning [`PreparedHeal`] so the caller can
-/// release its own input `Body` form and run one authoritative check on the canonical imported
-/// record (avoiding a duplicate full check and keeping peak RSS lean).
+/// [`heal_tolerance_defects`], the healed body's form
+/// dropped: its record alone, for a caller that makes its own body of it and need not hold both.
 ///
 /// # Errors
 /// As [`heal_tolerance_defects`].
@@ -470,143 +483,8 @@ pub fn prepare_tolerance_heal(
     body: &Body,
     order: &Order,
 ) -> Result<(Option<PreparedHeal>, HealReport)> {
-    let mut report = HealReport {
-        before: None,
-        after: None,
-        kept: false,
-        tightened_edges: 0,
-        tightened_vertices: 0,
-        squeezed_edges: 0,
-        re_ended_edges: 0,
-        collapsed_faces: 0,
-        folded_hairpins: 0,
-        rebuilt_trims: 0,
-        cut_pieces: 0,
-        largest_bound: 0.0,
-        refused: Vec::new(),
-        why_not: None,
-    };
-    if !is_face_order_of(body, order) {
-        return Err(Error::Argument);
-    }
-    let made = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let (mut a, copies, tolerances, proof, seen) = {
-            let g = body.lock();
-            if order.faces.iter().any(|&f| g.face(f).is_err()) {
-                return Ok(Err(Error::Argument));
-            }
-            let (a, map) = brep_copy_mapped(k, &g)?;
-            let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
-                EntityRef::Face(f) => Some(f),
-                _ => None,
-            }) else {
-                return Ok(Err(Error::Exception));
-            };
-            let mut tolerances = Vec::new();
-            for &e in g.edge_list() {
-                if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
-                    tolerances.push((EntityRef::Edge(c), g.edge(e)?.tolerance));
-                }
-            }
-            for &v in g.vertex_list() {
-                if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
-                    tolerances.push((EntityRef::Vertex(c), g.vertex(v)?.tolerance));
-                }
-            }
-            (a, copies, tolerances, g.proof(), g.edits())
-        };
-        let healed = match edit_brep(k, &mut a, |k, b, scope| {
-            heal_short_edges_and_slivers(k, b, scope.env)
-        }) {
-            Ok(h) => h,
-            Err(e) if e.is_cancelled() => return Err(e),
-            Err(e) => return Ok(Ok(Err(format!("the heal failed: {e}")))),
-        };
-        Ok(Ok(Ok((a, proof, healed, copies, tolerances, seen))))
-    });
-    let made = match made.and_then(|r| r) {
-        Ok(made) => made,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e)
-        }
-        Err(e) => {
-            let before = body.check(CheckLevel::All)?;
-            if !before.is_valid() {
-                return Err(e);
-            }
-            report.before = Some(before);
-            report.why_not = Some("the body passes the check".into());
-            return Ok((None, report));
-        }
-    };
-    let (a, proof, healed, copies, tolerances, seen) = match made {
-        Ok(made) => made,
-        Err(why) => {
-            report.why_not = Some(why);
-            return Ok((None, report));
-        }
-    };
-    summarise(&healed, &mut report);
-    if nothing_healed(&healed) {
-        report.why_not = Some("nothing the heal takes could be proved".into());
-        return Ok((None, report));
-    }
-    let before = body.check(CheckLevel::All)?;
-    report.before = Some(before.clone());
-    if before.is_valid() {
-        report.why_not = Some("the body passes the check".into());
-        return Ok((None, report));
-    }
-    let finished = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let expect = Expect::of_readonly_unless_held(k, body, Some(&proof), seen)?;
-        let Some(expect) = expect else {
-            return Ok(Err(Error::ChangedMeanwhile));
-        };
-        Ok(Ok(match finish(k, a, expect)? {
-            Ok(a) => Ok(a),
-            Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
-        }))
-    });
-    let healed_brep = match finished.and_then(|r| r)? {
-        Ok(a) => a,
-        Err(why) => {
-            report.why_not = Some(why);
-            return Ok((None, report));
-        }
-    };
-    {
-        let grew = count_grown_tolerances(&healed_brep, &tolerances, None);
-        if grew > 0 {
-            report.why_not = Some(format!("the heal would grow {grew} tolerances"));
-            return Ok((None, report));
-        }
-    }
-    let candidate = Body::new(healed_brep);
-    let (record, healed_order) = candidate.to_record()?;
-    let rec_grew = {
-        let g = candidate.lock();
-        count_grown_tolerances(&g, &tolerances, None)
-    };
-    drop(candidate);
-    if rec_grew > 0 {
-        report.why_not = Some(format!("the heal would grow {rec_grew} tolerances"));
-        return Ok((None, report));
-    }
-    let copy_index: std::collections::HashMap<_, _> =
-        copies.iter().enumerate().map(|(i, &c)| (c, i)).collect();
-    let face_source = healed_order
-        .faces
-        .iter()
-        .map(|f| copy_index.get(f).copied())
-        .collect::<Option<Vec<usize>>>()
-        .ok_or(Error::Exception)?;
-    Ok((
-        Some(PreparedHeal {
-            record,
-            face_source,
-        }),
-        report,
-    ))
+    let (healed, report) = heal_tolerance_defects(body, order)?;
+    Ok((healed.map(PreparedHeal::from), report))
 }
 
 /// What [`repair_bad_gaps`] found and did.
@@ -1154,9 +1032,8 @@ pub fn heal_curve_cusps(
     ))
 }
 
-/// Runs [`heal_curve_cusps`] up through `to_record` and tolerance-growth verification,
-/// dropping the transient candidate `Body` before returning [`PreparedHeal`] (as
-/// [`prepare_tolerance_heal`]).
+/// [`heal_curve_cusps`], the healed body's form
+/// dropped: its record alone, for a caller that makes its own body of it and need not hold both.
 ///
 /// # Errors
 /// As [`heal_curve_cusps`].
@@ -1164,165 +1041,8 @@ pub fn prepare_curve_cusp_heal(
     body: &Body,
     order: &Order,
 ) -> Result<(Option<PreparedHeal>, CurveCuspReport)> {
-    let mut report = CurveCuspReport {
-        before: None,
-        after: None,
-        kept: false,
-        trimmed_edges: 0,
-        split_edges: 0,
-        refit_edges: 0,
-        healed_trims: 0,
-        largest_gap: 0.0,
-        refused: Vec::new(),
-        why_not: None,
-    };
-    if !is_face_order_of(body, order) {
-        return Err(Error::Argument);
-    }
-    let made = run_on("heal_curve_cusps", &[("brep", body)], |k| {
-        let Some((mut a, copies, tolerances, max_orig_tol, seen)) = ({
-            let g = body.lock();
-            if has_any_curve_cusp(k, &g)? {
-                let (a, map) = brep_copy_mapped(k, &g)?;
-                let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
-                    EntityRef::Face(f) => Some(f),
-                    _ => None,
-                }) else {
-                    return Ok(Err(Error::Exception));
-                };
-                let mut tolerances = Vec::new();
-                let mut max_orig_tol = g.tolerance();
-                for &e in g.edge_list() {
-                    let tol = g.edge(e)?.tolerance;
-                    max_orig_tol = max_orig_tol.max(tol);
-                    if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
-                        tolerances.push((EntityRef::Edge(c), tol));
-                    }
-                }
-                for &v in g.vertex_list() {
-                    let tol = g.vertex(v)?.tolerance;
-                    max_orig_tol = max_orig_tol.max(tol);
-                    if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
-                        tolerances.push((EntityRef::Vertex(c), tol));
-                    }
-                }
-                Some((a, copies, tolerances, max_orig_tol, g.edits()))
-            } else {
-                None
-            }
-        }) else {
-            return Ok(Ok(Ok(None)));
-        };
-        let healed = match edit_brep(k, &mut a, |k, b, scope| {
-            kernel_heal_curve_cusps(k, b, scope.env)
-        }) {
-            Ok(h) => h,
-            Err(e) if e.is_cancelled() => return Err(e),
-            Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
-        };
-        Ok(Ok(Ok(Some((
-            a,
-            healed,
-            copies,
-            tolerances,
-            max_orig_tol,
-            seen,
-        )))))
-    });
-    let made = match made.and_then(|r| r) {
-        Ok(made) => made,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e)
-        }
-        Err(e) => {
-            let before = body.check(CheckLevel::All)?;
-            if !before.is_valid() {
-                return Err(e);
-            }
-            report.before = Some(before);
-            report.why_not = Some("the body passes the check".into());
-            return Ok((None, report));
-        }
-    };
-    let (a, healed, copies, tolerances, max_orig_tol, seen) = match made {
-        Ok(Some(made)) => made,
-        Ok(None) => {
-            report.why_not = Some("no curve cusp could be healed".into());
-            return Ok((None, report));
-        }
-        Err(why) => {
-            report.why_not = Some(why);
-            return Ok((None, report));
-        }
-    };
-    if healed.any_changed() {
-        let grew = count_grown_tolerances(&a, &tolerances, Some(max_orig_tol));
-        if grew > 0 {
-            report.why_not = Some(format!("the heal would grow {grew} tolerances"));
-            return Ok((None, report));
-        }
-    }
-    summarise_curve_cusps(&healed, &mut report);
-    if !healed.any_changed() {
-        report.why_not = Some("no curve cusp could be healed".into());
-        return Ok((None, report));
-    }
-    let before = body.check(CheckLevel::All)?;
-    report.before = Some(before.clone());
-    if before.is_valid() {
-        report.why_not = Some("the body passes the check".into());
-        return Ok((None, report));
-    }
-    let finished = run_on("heal_curve_cusps", &[("brep", body)], |k| {
-        let expect = Expect::of_readonly_unless_held(k, body, None, seen)?;
-        let Some(expect) = expect else {
-            return Ok(Err(Error::ChangedMeanwhile));
-        };
-        Ok(Ok(match finish(k, a, expect)? {
-            Ok(a) => {
-                let grew = count_grown_tolerances(&a, &tolerances, Some(max_orig_tol));
-                if grew > 0 {
-                    Err(format!("the heal would grow {grew} tolerances"))
-                } else {
-                    Ok(a)
-                }
-            }
-            Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
-        }))
-    });
-    let healed_brep = match finished.and_then(|r| r)? {
-        Ok(a) => a,
-        Err(why) => {
-            report.why_not = Some(why);
-            return Ok((None, report));
-        }
-    };
-    let candidate = Body::new(healed_brep);
-    let (record, healed_order) = candidate.to_record()?;
-    let rec_grew = {
-        let g = candidate.lock();
-        count_grown_tolerances(&g, &tolerances, Some(max_orig_tol))
-    };
-    drop(candidate);
-    if rec_grew > 0 {
-        report.why_not = Some(format!("the heal would grow {rec_grew} tolerances"));
-        return Ok((None, report));
-    }
-    let copy_index: std::collections::HashMap<_, _> =
-        copies.iter().enumerate().map(|(i, &c)| (c, i)).collect();
-    let face_source = healed_order
-        .faces
-        .iter()
-        .map(|f| copy_index.get(f).copied())
-        .collect::<Option<Vec<usize>>>()
-        .ok_or(Error::Exception)?;
-    Ok((
-        Some(PreparedHeal {
-            record,
-            face_source,
-        }),
-        report,
-    ))
+    let (healed, report) = heal_curve_cusps(body, order)?;
+    Ok((healed.map(PreparedHeal::from), report))
 }
 
 /// What [`heal_periodic_seams`] found and did.
@@ -1606,9 +1326,8 @@ pub fn heal_periodic_seams(
     ))
 }
 
-/// Runs [`heal_periodic_seams`] up through `to_record` and tolerance-growth verification,
-/// dropping the transient candidate `Body` before returning [`PreparedHeal`] (as
-/// [`prepare_tolerance_heal`]).
+/// [`heal_periodic_seams`], the healed body's form
+/// dropped: its record alone, for a caller that makes its own body of it and need not hold both.
 ///
 /// # Errors
 /// As [`heal_periodic_seams`].
@@ -1616,21 +1335,76 @@ pub fn prepare_periodic_seam_heal(
     body: &Body,
     order: &Order,
 ) -> Result<(Option<PreparedHeal>, PeriodicSeamReport)> {
-    let mut report = PeriodicSeamReport {
+    let (healed, report) = heal_periodic_seams(body, order)?;
+    Ok((healed.map(PreparedHeal::from), report))
+}
+
+/// What [`heal_face_loops`] found and did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceLoopReport {
+    /// The full check of the body as it came; `None` when no edit was made.
+    pub before: Option<CheckReport>,
+    /// The full check of the healed copy; `None` when no edit was made.
+    pub after: Option<CheckReport>,
+    /// Whether the healed copy is the result.
+    pub kept: bool,
+    /// Loops of no area removed (slits: a loop that runs along each of its edges there and
+    /// back, edges no other face uses).
+    pub dropped_loops: usize,
+    /// Faces whose outer loop was not listed first, and now is.
+    pub reordered_faces: usize,
+    /// Faces whose loops fail the check, left as they were, each with why.
+    pub refused: Vec<String>,
+    /// Why the healed copy was not kept, when it was not.
+    pub why_not: Option<String>,
+}
+
+fn loop_refusal_text(r: LoopRefusal) -> &'static str {
+    match r {
+        LoopRefusal::OrientationUnknown => {
+            "the orientation of a loop of the face could not be computed"
+        }
+        LoopRefusal::ZeroAreaLoopSharesEdges => "a loop of no area shares edges with other faces",
+        LoopRefusal::NoOuterLoop => "no loop of the face runs as an outer loop",
+        LoopRefusal::SeveralOuterLoops => "more than one loop of the face runs as an outer loop",
+    }
+}
+
+/// Heals the face loops the full check refuses as "bad orientation" or "zero area", where an
+/// exact edit does it (`solidcore::heal::face_loops`): a slit loop (no area, its edges run
+/// there and back and bound no other face) is removed, and a face's one outer loop is put
+/// first. No geometry moves and no tolerance changes.
+///
+/// The heal runs on a copy; the copy is the result only when it meets the result contract of
+/// the body as it came, and its full check fails fewer tests than the body's and no kind of test
+/// more often. Otherwise `None`, with why.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for an `order` not matching `body`; [`Error::Cancelled`] when stopped;
+/// those of [`Body::check`], copy, or record conversion.
+pub fn heal_face_loops(body: &Body, order: &Order) -> Result<(Option<HealedBody>, FaceLoopReport)> {
+    let mut report = FaceLoopReport {
         before: None,
         after: None,
         kept: false,
-        moved_seams: 0,
-        opened_analytics: 0,
-        split_seams: 0,
+        dropped_loops: 0,
+        reordered_faces: 0,
         refused: Vec::new(),
         why_not: None,
     };
-    if !is_face_order_of(body, order) {
-        return Err(Error::Argument);
+    {
+        let g = body.lock();
+        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect();
+        if unique.len() != order.faces.len()
+            || order.faces.len() != g.face_list().len()
+            || order.faces.iter().any(|&f| g.face(f).is_err())
+        {
+            return Err(Error::Argument);
+        }
     }
-    let made = run_on("heal_periodic_seams", &[("brep", body)], |k| {
-        let (mut a, copies, tolerances, max_existing, seen) = {
+    let made = run_on("heal_face_loops", &[("brep", body)], |k| {
+        let (mut a, copies) = {
             let g = body.lock();
             let (a, map) = brep_copy_mapped(k, &g)?;
             let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
@@ -1639,78 +1413,42 @@ pub fn prepare_periodic_seam_heal(
             }) else {
                 return Ok(Err(Error::Exception));
             };
-            let mut tolerances = Vec::new();
-            let mut max_existing = g.tolerance();
-            for &f in g.face_list() {
-                let t = g.face(f)?.tolerance;
-                max_existing = max_existing.max(t);
-                if let Ok(Some(EntityRef::Face(c))) = map.get_at(Some(EntityRef::Face(f))) {
-                    tolerances.push((EntityRef::Face(c), t));
-                }
-            }
-            for &e in g.edge_list() {
-                let t = g.edge(e)?.tolerance;
-                max_existing = max_existing.max(t);
-                if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
-                    tolerances.push((EntityRef::Edge(c), t));
-                }
-            }
-            for &v in g.vertex_list() {
-                let t = g.vertex(v)?.tolerance;
-                max_existing = max_existing.max(t);
-                if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
-                    tolerances.push((EntityRef::Vertex(c), t));
-                }
-            }
-            (a, copies, tolerances, max_existing, g.edits())
+            (a, copies)
         };
-        let healed = match core_heal_periodic_seams(k, &mut a) {
+        let healed = match core_heal_face_loops(k, &mut a) {
             Ok(h) => h,
             Err(e) if e.is_cancelled() => return Err(e),
-            Err(e) => return Ok(Ok(Err(format!("the seam heal failed: {e}")))),
+            Err(e) => return Ok(Ok(Err(format!("the loop heal failed: {e}")))),
         };
-        if healed.healed_faces.is_empty() {
-            return Ok(Ok(Ok((a, healed, copies, tolerances, max_existing))));
+        if !healed.edited() {
+            return Ok(Ok(Ok((a, healed, copies))));
         }
-        let expect = Expect::of_readonly_unless_held(k, body, None, seen)?;
-        let Some(expect) = expect else {
-            return Ok(Err(Error::ChangedMeanwhile));
+        let mut expect_copy = {
+            let g = body.lock();
+            brep_copy_mapped(k, &g)?.0
         };
+        let expect = Expect::of(k, &mut expect_copy)?;
         Ok(Ok(match finish(k, a, expect)? {
-            Ok(a) => Ok((a, healed, copies, tolerances, max_existing)),
+            Ok(a) => Ok((a, healed, copies)),
             Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
         }))
     });
-    let made = match made.and_then(|r| r) {
-        Ok(made) => made,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e)
-        }
-        Err(e) => {
-            let before = body.check(CheckLevel::All)?;
-            if !before.is_valid() {
-                return Err(e);
-            }
-            report.before = Some(before);
-            report.why_not = Some("the body passes the check".into());
-            return Ok((None, report));
-        }
-    };
-    let (healed_brep, healed, copies, tolerances, max_existing) = match made {
+    let (healed_brep, healed, copies) = match made.and_then(|r| r)? {
         Ok(made) => made,
         Err(why) => {
             report.why_not = Some(why);
             return Ok((None, report));
         }
     };
-    summarise_periodic_seams(&healed, &mut report);
-    if healed.healed_faces.is_empty() {
-        report.why_not = Some("no periodic seam defect could be repaired".into());
-        return Ok((None, report));
-    }
-    let grew = count_grown_seam_tolerances(&healed_brep, &tolerances, max_existing);
-    if grew > 0 {
-        report.why_not = Some(format!("the seam heal would grow {grew} tolerances"));
+    report.dropped_loops = healed.dropped_loops.iter().map(|&(_, n)| n).sum();
+    report.reordered_faces = healed.reordered_faces.len();
+    report.refused = healed
+        .refused_faces
+        .iter()
+        .map(|&(_, r)| format!("face left: {}", loop_refusal_text(r)))
+        .collect();
+    if !healed.edited() {
+        report.why_not = Some("no face loop could be healed".into());
         return Ok((None, report));
     }
     let before = body.check(CheckLevel::All)?;
@@ -1720,36 +1458,41 @@ pub fn prepare_periodic_seam_heal(
         return Ok((None, report));
     }
     let candidate = Body::new(healed_brep);
-    let (record, healed_order) = candidate.to_record()?;
-    let rec_grew = {
-        let g = candidate.lock();
-        count_grown_seam_tolerances(&g, &tolerances, max_existing)
-    };
-    drop(candidate);
-    if rec_grew > 0 {
-        report.why_not = Some(format!("the seam heal would grow {rec_grew} tolerances"));
+    let after = candidate.check(CheckLevel::All)?;
+    report.after = Some(after.clone());
+    let was = classes(&before);
+    let new: Vec<String> = classes(&after)
+        .into_iter()
+        .filter(|(class, n)| *n > was.get(class).copied().unwrap_or(0))
+        .map(|(class, _)| class)
+        .collect();
+    if !new.is_empty() {
+        report.why_not = Some(format!(
+            "the healed body fails more tests of a kind than the body: {}",
+            new.join(", ")
+        ));
         return Ok((None, report));
     }
-    let parent_of: BTreeMap<_, _> = healed.created_faces.iter().copied().collect();
-    let source_index = |mut f| -> Option<usize> {
-        let mut hops = 0usize;
-        while let Some(&parent) = parent_of.get(&f) {
-            f = parent;
-            hops += 1;
-            if hops > healed.created_faces.len() {
-                return None;
-            }
-        }
-        copies.iter().position(|c| *c == f)
-    };
+    if after.failures >= before.failures {
+        report.why_not = Some(format!(
+            "the healed body fails {} tests, the body {}",
+            after.failures, before.failures
+        ));
+        return Ok((None, report));
+    }
+    let (record, healed_order) = candidate.to_record()?;
+    // the heal removes and creates no face: each face of the copy is one of the body's
+    let source: BTreeMap<_, usize> = copies.iter().enumerate().map(|(ii, &c)| (c, ii)).collect();
     let face_source = healed_order
         .faces
         .iter()
-        .map(|&f| source_index(f))
+        .map(|f| source.get(f).copied())
         .collect::<Option<Vec<usize>>>()
         .ok_or(Error::Exception)?;
+    report.kept = true;
     Ok((
-        Some(PreparedHeal {
+        Some(HealedBody {
+            body: candidate,
             record,
             face_source,
         }),

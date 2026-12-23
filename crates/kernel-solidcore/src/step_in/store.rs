@@ -61,11 +61,12 @@ pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) 
     f()
 }
 
-/// The installed store, with the key of `text` read selecting `body_index` and healing or not
-/// (`heal`) under this thread's rigor.
-pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<(Arc<dyn ImportStore>, String)> {
+/// The installed store, with the key of `text` read selecting `body_index`, healing or not
+/// (`heal`), and reading closed-shell surface models as surfaces or solids
+/// (`closed_surface_models`) under this thread's rigor.
+pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool) -> Option<(Arc<dyn ImportStore>, String)> {
     let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
-    let key = key(store.identity(), text, body_index, heal, &format!("{:?}", crate::rigor::rigor()));
+    let key = key(store.identity(), text, body_index, heal, closed_surface_models, &format!("{:?}", crate::rigor::rigor()));
     Some((store, key))
 }
 
@@ -74,9 +75,9 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
 const MAGIC: &[u8; 8] = b"SCSTEPI4";
 
-fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, rigor: &str) -> String {
+fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
-    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor]);
+    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor, closed_surface_models]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
 
@@ -411,9 +412,10 @@ fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
     if to_measure.is_empty() {
         return;
     }
-    // Measure heavy bodies sequentially in read-before-healed order (preserving input order for
-    // equal face counts) so each large body gets all worker threads via `summands_beside` without
-    // `POOL_BUSY` contention and healed copies hit `FaceMassMemo` populated by their read copy.
+    // Measure heavy bodies one after another, the most faces first, so each gets all the worker
+    // threads without another body holding them. Bodies of as many faces keep their order, a
+    // read body before its healed copy, which then finds its unchanged faces measured; a healed
+    // copy that lost faces comes after its read one too.
     // Lighter bodies run in parallel across outer threads as before.
     const HEAVY_FACES: usize = 500;
     let (mut heavy, mut light): (Vec<&crate::Body>, Vec<&crate::Body>) = to_measure.into_iter().partition(|b| b.face_count() >= HEAVY_FACES);
