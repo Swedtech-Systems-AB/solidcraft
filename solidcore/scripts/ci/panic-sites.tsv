@@ -30,9 +30,8 @@ crates/solidcore-kernel/src/eval/forms_view_queries/native_face/trim.rs	restrict
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face/trim.rs	restrict_trim	with_capacity	1	proven	Vec::with_capacity(pieces.len())	bounded_bezier_pieces emits at most count - degree pieces and checks count <= MAX_CONTROLS (16384).
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face/trim.rs	restrict_trim	with_capacity	2	proven	Vec::with_capacity(p + 1)	restrict_trim checks 1 <= p <= MAX_DEGREE (32) before reserving at most 33 interval controls.
 crates/solidcore-kernel/src/eval/ray_spline.rs	clamp_trim_range	f64::clamp	1	proven	clamp(low, high)	The closure is evaluated only when both bounds are finite and low < high.
-crates/solidcore-step/src/eval.rs	BSplineSurface::point	with_capacity	1	proven	Vec::with_capacity(nu)	nu = points.len(), already in memory
 crates/solidcore-step/src/eval.rs	expanded	with_capacity	1	proven	Vec::with_capacity(total)	total == points + degree + 1 with degree < points, checked just above: at most twice the points, already in memory
-crates/solidcore-step/src/eval.rs	de_boor_lazy	with_capacity	1	proven	Vec::with_capacity(count)	count = degree + 1; every caller gets its span from span_and_window, whose validate_knots refuses degree >= the control-point count, so count is at most the control points already in memory
+crates/solidcore-step/src/eval.rs	de_boor_lazy	with_capacity	1	proven	Vec::with_capacity(count)	count = degree + 1, at most the control points already in memory: a point's span comes from span_and_window, whose validate_knots refuses degree >= the control-point count, and a curve across a surface's from knots expanded refuses alike (total == points + degree + 1 with degree < points)
 crates/solidcore-step/src/read.rs	Reader::bspline_surface	with_capacity	1	proven	Vec::with_capacity(rows.len().min(MAX_CTRL))	rows.len() of rows already in memory, and at most MAX_CTRL
 crates/solidcore-step/src/read.rs	Reader::read_curve	with_capacity	1	proven	Vec::with_capacity(items.len())	the length of a collection already in memory
 crates/solidcore-step/src/read.rs	implied_knots	int-div	1	proven	(n_ctrl - 1) / degree	degree == 0 is refused just above
@@ -111,6 +110,8 @@ crates/solidcore-step/src/write/topology.rs	surface	with_capacity	2	proven	Vec::
 crates/solidcore-step/src/write.rs	RealText::write_str	copy_from_slice	1	proven	copy_from_slice(s.as_bytes())	slot is bytes.get_mut(self.len..end) with end = self.len + s.len(), so the slice lengths match
 crates/solidcore-step/src/write.rs	Writer::end_shared	String::truncate	1	proven	truncate(line)	line is the text's length when the line was started, the text only added to since, so it is at most the length and on a character boundary
 crates/solidcore-step/src/write.rs	real	with_capacity	1	proven	String::with_capacity(REAL_MAX)	REAL_MAX is the constant 32
+crates/solidcore-blend/src/blend/band_islands.rs	around	Ord::clamp	1	proven	clamp(1, RIM_SAMPLES)	constant bounds 1 <= RIM_SAMPLES (8)
+crates/solidcore-blend/src/blend/band_islands.rs	around	int-div	1	proven	MOST_AROUND / edges.len().max(1)	the divisor is at least 1
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	with_capacity	1	proven	Vec::with_capacity(n)	n = contacts.len(), an in-memory collection
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	1	proven	(j + 1) % 3	constant non-zero divisor
@@ -635,8 +636,6 @@ crates/solidcore-kernel/src/heal/gap.rs	samples_per_interval	int-rem	1	proven	pe
 crates/solidcore-kernel/src/heal/gap.rs	trimmed_span_values	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/heal/heal_data/p1.rs	brep_regions_from_infinite	rotate	1	proven	rotate_left(at)	at is position() in the same regions Vec
 crates/solidcore-kernel/src/heal/heal_data/p2.rs	HealData::cache_coin_vertices	copy_from_slice	1	proven	copy_from_slice(&hist)	hist is [u64; GAPSIZE_BUCKET_CNT] and destination length checked equal to GAPSIZE_BUCKET_CNT
-crates/solidcore-kernel/src/heal/heal_data/p2.rs	PairProbArray::remove	Vec::drain	1	proven	drain(ii..ii + 2)	both get(ii) and get(ii + 1) pass through flag()?, which returns Err for None
-crates/solidcore-kernel/src/heal/heal_data/p2.rs	PairProbArray::remove	Vec::remove	1	proven	remove(ii)	guarded by ii < prob_array.len() of the same Vec
 crates/solidcore-kernel/src/heal/heal_data/p2.rs	remove_first	Vec::remove	1	proven	remove(i)	i is position() in the same Vec
 crates/solidcore-kernel/src/heal/heal_data/p3.rs	HealData::fix_coin_vertices	int-div	1	proven	pairs.len() / 2	constant non-zero divisor
 crates/solidcore-kernel/src/heal/stitch/p1.rs	sort_by_param	Vec::insert	1	proven	insert(0, ii)	index 0 is never past the end
@@ -912,14 +911,17 @@ crates/solidcore-kernel/src/offset/construction/bernstein.rs	split_1d	windows	1	
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	split_1d	with_capacity	1	proven	Vec::with_capacity(c.len())	the length of a Vec already in memory
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	split_1d	with_capacity	2	proven	Vec::with_capacity(c.len())	the length of a Vec already in memory
 crates/solidcore-kernel/src/offset/construction/sheets.rs	greville	windows	1	proven	windows(DEGREE + 2)	constant non-zero size (DEGREE is a const)
+crates/solidcore-kernel/src/offset/construction/sheets.rs	greville_of	windows	1	proven	windows(deg + 2)	window length deg + 2 is at least 2, never zero (deg is a spline degree)
 crates/solidcore-kernel/src/offset/construction/sheets.rs	least_radius	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/offset/construction/sheets.rs	least_radius	f64::clamp	2	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/offset/construction/sheets.rs	local	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/offset/construction/sheets.rs	local	f64::clamp	2	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/offset/construction/sheets.rs	span_of	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	Ord::clamp	1	proven	clamp(1, MAX_ORDER)	constant bounds 1 <= MAX_ORDER (3)
+crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	with_capacity	1	proven	Vec::with_capacity(gp.len())	the length of a Vec that already exists, so the capacity cannot overflow
 crates/solidcore-offset/src/offset/offset_executive/consumed.rs	hull	Ord::clamp	1	proven	clamp(1, MAX_PIECES)	constant bounds 1 <= MAX_PIECES (8)
 crates/solidcore-offset/src/offset/offset_executive/p1.rs	sort_edgeuses	swap	1	open	swap(i - 1, i)	
-crates/solidcore-offset/src/offset/offset_executive/p2.rs	api_shell_brep_full	with_capacity	1	open	Vec::with_capacity(faces.len())	
+crates/solidcore-offset/src/offset/offset_executive/p2.rs	api_shell_brep_full_as	with_capacity	1	open	Vec::with_capacity(faces.len())	
 crates/solidcore-offset/src/offset/offset_executive/step_gaps.rs	OffsetExecutive::split_corner_vertices	int-rem	1	open	(kk + 1) % num	
 crates/solidcore-offset/src/offset/offset_faces.rs	OffsetFacesExecutive::join_across_closed_walls	Vec::remove	1	proven	remove(at)	at comes from position() over the same Vec just above
 crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::create_step_wall	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
@@ -1155,6 +1157,7 @@ crates/solidcore-kernel/src/sweep/topology_sweep/store.rs	SweepStore::unlock_mar
 crates/solidcore-kernel/src/sweep/topology_sweep/store.rs	body_pair_mut	split_at	1	proven	split_at_mut(si.max(di))	entry() validates both base-adjusted indices against the same slots Vec
 crates/solidcore-kernel/src/topology.rs	Brep::add_loop	with_capacity	1	open	Vec::with_capacity(edges.len())	
 crates/solidcore-kernel/src/topology.rs	Brep::end_surface_owner_cleared	Vec::remove	1	open	remove(i)	
+crates/solidcore-kernel/src/topology.rs	remove_listed	Vec::remove	1	proven	remove(at)	guarded by if at < list.len() just above
 crates/solidcore-offset/src/topology/brep/local_operation.rs	local_operation	with_capacity	1	open	Vec::with_capacity(all_faces.len())	
 crates/solidcore-kernel/src/topology/brep/p1.rs	Brep::fix_region_order	rotate	1	proven	rotate_left(pos)	pos is position() in the same region order Vec
 crates/solidcore-kernel/src/topology/brep/p1.rs	Brep::set_region_list_head	rotate	1	proven	rotate_left(pos)	pos is position() in the same region order Vec
@@ -1331,7 +1334,6 @@ crates/solidcore-step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) /
 crates/solidcore-step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
 crates/solidcore-kernel/src/curve/curve/turning.rs	binom	int-div	1	proven	c.saturating_mul((n - i) as u128) / (i as u128 + 1)	the divisor i + 1 is at least 1
 crates/solidcore-kernel/src/boolean/merge/p4/arena_pair.rs	ArenaPair::prepared_split_points	with_capacity	1	proven	Vec::with_capacity(uvs.len())	uvs is a live &[Point2] (two f64, 16 bytes each); uvs.len() i32 (4 bytes each) is a quarter of an allocation that already exists, never past isize::MAX bytes
-crates/solidcore-kernel/src/eval/agreement.rs	walk	with_capacity	1	proven	Vec::with_capacity(brep.edges.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/heal/bad_gaps.rs	tighten_to_proved_widths	with_capacity	1	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/heal/bad_gaps.rs	tighten_to_proved_widths	with_capacity	2	proven	Vec::with_capacity(non_blocking.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/heal/stitch/bounds.rs	curves_impl	Ord::clamp	1	proven	clamp(p, count - 1)	validate(x) and validate(y) just above refuse count <= p, and p > 0 is checked, so count - 1 >= p (min <= max, no underflow)

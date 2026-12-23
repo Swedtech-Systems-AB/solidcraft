@@ -37,7 +37,7 @@ pub(crate) use solidcraft_kernel_api::heal_preference::{held_current, within_hel
 pub use solidcraft_kernel_api::HealFailure;
 
 /// What each heal did: the interface's.
-pub use solidcraft_kernel_api::op_values::{CurveCuspHeal, GapRepair, SeamHeal, ToleranceHeal};
+pub use solidcraft_kernel_api::op_values::{CurveCuspHeal, GapRepair, LoopHeal, SeamHeal, ToleranceHeal};
 
 /// `body` healed of its tolerance-scale defects (module docs) and what was done, or `None`
 /// when there is nothing the heal can prove or its result would not be better (the body as it
@@ -119,7 +119,8 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>, ops_was_settled: &
     body.release_kernel_forms_since(before_forms);
     // the healed part keeps the part's sticky veto on regularizing its faces
     let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
-    // The body kept is SMLib's of the healed record, checked once on its own form.
+    // The body kept is SMLib's of the healed record, not the body solidcore-ops checked: it
+    // stands only on its own check.
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "tolerance heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
@@ -193,7 +194,7 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
     if let Some(heal) = crate::validation::tried(body).cusps.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again();
     }
-    let skipped_by_check = own.is_some_and(|check| !has_curve_cusp_failure(check));
+    let skipped_by_check = own.is_some_and(|check| !may_have_curve_cusps(check));
     let mut ops_was_settled = false;
     let healed = if skipped_by_check { Ok(None) } else { curve_cusp_heal_of(body, own, &mut ops_was_settled) };
     // A skip decided on the check given is not the heal's answer: a call given no check runs
@@ -207,23 +208,20 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
     healed
 }
 
-/// Whether `check` reports any defect class that [`heal_curve_cusps`] detects and repairs
+/// Whether `body` may have a defect that [`heal_curve_cusps`] detects and repairs, by its `check`
 /// (`SmBSplineCurve::Test #13` for 2D UV trims or `SmBSplineCurve::Test #14` for 3D edge curves).
-/// Unrecognized test names return `true` conservatively so the healer still inspects the body.
-fn has_curve_cusp_failure(check: &CheckFailure) -> bool {
-    check.tests.iter().any(|t| match kind(&t.name).as_deref() {
-        Some("SmBSplineCurve::Test #13" | "SmBSplineCurve::Test #14") | None => true,
-        Some(_) => false,
-    })
+/// Those tests are of the check's second half, which does not run where its first fails: a check
+/// that names no failure only that half finds rules nothing out, nor does one naming none at all
+/// or an unrecognized test. The healer then inspects the body itself.
+fn may_have_curve_cusps(check: &CheckFailure) -> bool {
+    let first_half = |kind: &str| kind.starts_with("SmBrep::") || kind.starts_with("SmTrimmingTools::");
+    let kinds: Vec<Option<String>> = check.tests.iter().map(|t| kind(&t.name)).collect();
+    let second_half_ran = kinds.iter().flatten().any(|k| !first_half(k));
+    !second_half_ran || kinds.iter().any(|k| matches!(k.as_deref(), Some("SmBSplineCurve::Test #13" | "SmBSplineCurve::Test #14") | None))
 }
 
 /// [`heal_curve_cusps_given_check`], run.
 fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>, ops_was_settled: &mut bool) -> Result<Option<(Body, CurveCuspHeal)>> {
-    if let Some(check) = own
-        && !has_curve_cusp_failure(check)
-    {
-        return Ok(None);
-    }
     let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(None);
@@ -617,6 +615,121 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>, ops_was_settle
     Ok(SeamHealOutcome::Healed(Box::new(out), seam_heal))
 }
 
+/// Whether `check` fails a face loop's orientation tests (`SmTrimmingTools::Test #2–#4`, "unable
+/// to compute loop orientation", "bad orientation", "zero area"), which [`heal_face_loops`]
+/// looks at. A test it cannot name counts, so the heal still looks.
+fn has_loop_failure(check: &CheckFailure) -> bool {
+    check.tests.iter().any(|t| match kind(&t.name).as_deref() {
+        Some("SmTrimmingTools::Test #2" | "SmTrimmingTools::Test #3" | "SmTrimmingTools::Test #4") | None => true,
+        Some(_) => false,
+    })
+}
+
+/// Whether every test `check` fails is a face loop's orientation test (`SmTrimmingTools::Test
+/// #2–#4`), and it fails some.
+pub(crate) fn only_loop_failures(check: &CheckFailure) -> bool {
+    !check.tests.is_empty()
+        && check
+            .tests
+            .iter()
+            .all(|t| matches!(kind(&t.name).as_deref(), Some("SmTrimmingTools::Test #2" | "SmTrimmingTools::Test #3" | "SmTrimmingTools::Test #4")))
+}
+
+/// Heals the face loops SMLib's check refuses as running the wrong way or enclosing no area
+/// (`SmTrimmingTools::Test #3`, `#4`) where an exact edit does it ([`solidcore_ops::heal::heal_face_loops`]:
+/// a slit loop removed, a face's one outer loop put first), keeping the result only when SMLib
+/// takes it and its check fails fewer tests and no kind more often, by solidcore-ops' check and
+/// by SMLib's own (`own`, else run here). `None` when nothing is kept.
+///
+/// # Errors
+/// As [`heal_tolerance_defects`].
+pub(crate) fn heal_face_loops(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, LoopHeal)>> {
+    // As [`heal_given_check`]: tried on this record and check before, and nothing kept.
+    if let Some(heal) = crate::validation::tried(body).loops.filter(|h| h.on == crate::validation::decided_on(body, own)) {
+        return heal.untaken.again();
+    }
+    let healed = face_loop_heal_of(body, own);
+    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
+        let on = crate::validation::decided_on(body, own);
+        crate::validation::know(body, |k| k.tried.loops = Some(crate::validation::Heal { untaken, on }));
+    }
+    healed
+}
+
+/// [`heal_face_loops`], run.
+fn face_loop_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, LoopHeal)>> {
+    if let Some(check) = own
+        && !has_loop_failure(check)
+    {
+        return Ok(None);
+    }
+    let Some(form) = body.ops_body() else {
+        return Ok(None);
+    };
+    let (ops, order) = &*form;
+    let run = || solidcore_ops::heal::heal_face_loops(ops, order);
+    let healed = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, run),
+        None => run(),
+    };
+    let (healed, report) = healed.map_err(|e| match e {
+        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("face loop heal: {m}")),
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
+    })?;
+    let Some(healed) = healed else {
+        log::debug!(target: "repair", "face loop heal not kept: {:?} ({} refused: {:?})", report.why_not, report.refused.len(), report.refused);
+        return Ok(None);
+    };
+    let Some(before) = report.before.as_ref() else {
+        log::debug!(target: "repair", "face loop heal not kept: no check of the body decided it");
+        return Ok(None);
+    };
+    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    if let Some(refused) = out.smlib_refusal() {
+        log::debug!(target: "repair", "face loop heal not kept: SMLib refuses the healed body: {}", refused.why);
+        return Ok(None);
+    }
+    let check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| match e {
+        e @ KernelError::Internal(_) => e,
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the loop-healed body: {e}"))),
+    })?;
+    if let Some(why) = worse(before, check.as_ref()) {
+        log::debug!(target: "repair", "face loop heal not kept: {why}");
+        return Ok(None);
+    }
+    let checked;
+    let own = match own {
+        Some(own) => Some(own),
+        None => {
+            // A body SMLib's check does not run on sets the strictest bar, no failures:
+            // the heal is then kept only where its own result's check ran and passed.
+            checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| match e {
+                e @ KernelError::Internal(_) => e,
+                _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+                e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
+            })?;
+            checked.as_ref()
+        }
+    };
+    if check.is_some()
+        && let Some(why) = own.map_or(Some("SMLib's check passes the body".to_string()), |own| worse_than(own, check.as_ref()))
+    {
+        log::debug!(target: "repair", "face loop heal not kept: {why}");
+        return Ok(None);
+    }
+    let heal = LoopHeal {
+        dropped_loops: report.dropped_loops,
+        reordered_faces: report.reordered_faces,
+        failed: [own.map_or(before.failures, |o| o.failures), check.as_ref().map_or(0, |c| c.failures)],
+        face_source: healed.face_source,
+        check,
+    };
+    Ok(Some((out, heal)))
+}
+
 /// Whether the token over this thread's work is stopped.
 fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
@@ -847,11 +960,14 @@ mod tests {
     }
 
     #[test]
-    fn has_curve_cusp_failure_filters_only_non_cusp_known_tests() {
-        assert!(!has_curve_cusp_failure(&failed(&[("SmBrep::Test #59 Tolerance", 4), ("SmEdge::Test #7", 2)])));
-        assert!(has_curve_cusp_failure(&failed(&[("SmBSplineCurve::Test #13", 1)])));
-        assert!(has_curve_cusp_failure(&failed(&[("SmBSplineCurve::Test #14", 3)])));
-        assert!(has_curve_cusp_failure(&failed(&[("Unrecognized check line", 1)])));
+    fn curve_cusps_are_ruled_out_only_by_a_whole_check_without_them() {
+        assert!(!may_have_curve_cusps(&failed(&[("SmBrep::Test #59 Tolerance", 4), ("SmEdge::Test #7", 2)])));
+        assert!(may_have_curve_cusps(&failed(&[("SmBSplineCurve::Test #13", 1)])));
+        assert!(may_have_curve_cusps(&failed(&[("SmBSplineCurve::Test #14", 3)])));
+        assert!(may_have_curve_cusps(&failed(&[("Unrecognized check line", 1)])));
+        // the second half of the check did not run, or nothing says it did
+        assert!(may_have_curve_cusps(&failed(&[])));
+        assert!(may_have_curve_cusps(&failed(&[("SmBrep::Test #61 Edge Geometry", 2), ("SmTrimmingTools::Test #3", 1)])));
     }
 
     #[test]
@@ -919,7 +1035,7 @@ mod tests {
         r.edges[0].tolerance = 0.25;
         let body = Body::from_record(r).unwrap();
         let own = crate::validation::failing_check(&body).unwrap().into_failure().expect("the inflated tolerance fails the check");
-        assert!(!has_curve_cusp_failure(&own) && !has_periodic_seam_failure(&own), "{own:?}");
+        assert!(!may_have_curve_cusps(&own) && !has_periodic_seam_failure(&own), "{own:?}");
         assert_eq!(crate::validation::decided_on(&body, Some(&own)), crate::validation::decided_on(&body, None));
         assert!(heal_curve_cusps_given_check(&body, Some(&own)).unwrap().is_none());
         assert!(matches!(heal_periodic_seams(&body, Some(&own)), Ok(SeamHealOutcome::Unchanged)));

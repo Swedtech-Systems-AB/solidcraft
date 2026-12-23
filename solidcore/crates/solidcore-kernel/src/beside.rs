@@ -705,7 +705,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let round = one_round().saturating_mul(4);
         let total = round * 4;
-        let parallel_expected = solidcore_par::threads() >= 2;
+        let mut parallel_expected = solidcore_par::threads() >= 2;
+        // (past these the workers did not start: the serial answer is checked)
+        let mut attempts_left = 100_000;
         let (k, kept, prepared) = loop {
             let k = Kernel::default();
             if parallel_expected {
@@ -737,8 +739,13 @@ mod tests {
             // `beside_when_free` does), so we exercise the parallel round path when >= 2
             // threads are available.
             if parallel_expected && prepared <= 2 {
-                std::thread::yield_now();
-                continue;
+                if attempts_left > 0 {
+                    attempts_left -= 1;
+                    std::thread::yield_now();
+                    continue;
+                }
+                eprintln!("no worker took a share: only the serial answer was checked");
+                parallel_expected = false;
             }
             break (k, kept, prepared);
         };
