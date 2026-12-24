@@ -958,6 +958,226 @@ mod tests {
         }
     }
 
+    /// [`derivs_over`] as it was before it kept its reciprocals and Taylor steps: every quotient a
+    /// division, every step formed for each order, every buffer allocated.
+    fn reference_derivs_over(
+        cn: &NurbsCurve,
+        s: Ivl,
+        ld: usize,
+        piece: Option<usize>,
+        shift: CurveShift,
+    ) -> Result<Vec<V3<Ivl>>> {
+        let k0 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.lo));
+        let k1 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.hi));
+        let fixed = piece.is_some();
+        let p = cn.p;
+        let mut first = true;
+        let mut rd = vec![VZ; ld + 1];
+        for k in k0..=k1 {
+            let ki = k as isize;
+            let has_span = knot(&cn.u, ki) < knot(&cn.u, ki + 1);
+            if !has_span {
+                continue; // a knot repeated: no span
+            }
+            let a = if k == p || fixed {
+                s.lo
+            } else {
+                cmax(s.lo, knot(&cn.u, ki))
+            };
+            let b = if k + 1 == cn.n || fixed {
+                s.hi
+            } else {
+                cmin(s.hi, knot(&cn.u, ki + 1))
+            };
+            // an interval that ends on a knot is the span it lies in, not also the next one's
+            // end point
+            if a > b || (a == b && s.lo < s.hi) {
+                continue;
+            }
+            // the homogeneous curve is a polynomial of degree p on the span: its derivatives
+            // over [a, b] are its Taylor polynomials at the middle m, from exact point
+            // derivatives (rounding only)
+            let m = 0.5 * (a + b);
+            let nb = ders_basis_flat(&cn.u, k, p, Ivl::from(m), p);
+            let mut am = vec![VZ; p + 1];
+            let mut wm = vec![IZ; p + 1];
+            for d in 0..=p {
+                let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
+                for j in 0..=p {
+                    // k >= p (sm_Span)
+                    let li = 4 * (k + j - p);
+                    let nj = nb.at(d as isize, j as isize);
+                    let weight = pw_at(&cn.pw, li + 3);
+                    let coordinate = |axis: usize| {
+                        let value = Ivl::from(pw_at(&cn.pw, li + axis));
+                        match shift {
+                            // Subtract before summing derivatives. At collapsed
+                            // polynomial endpoints this preserves the exact zero
+                            // controls instead of subtracting two wide sums.
+                            CurveShift::About(o) => {
+                                let origin = Ivl::from(o.get(axis).copied().unwrap_or(f64::NAN));
+                                value
+                                    - if weight == 1.0 {
+                                        origin
+                                    } else {
+                                        origin * Ivl::from(weight)
+                                    }
+                            }
+                            _ => value,
+                        }
+                    };
+                    x = x + nj * coordinate(0);
+                    y = y + nj * coordinate(1);
+                    z = z + nj * coordinate(2);
+                    w = w + nj * Ivl::from(weight);
+                }
+                if let (Some(ad), Some(wd)) = (am.get_mut(d), wm.get_mut(d)) {
+                    *ad = V3 { x, y, z };
+                    *wd = w;
+                }
+            }
+            let (about, add_back) = match shift {
+                CurveShift::None | CurveShift::About(_) => (None, false),
+                CurveShift::Middle if a == b => (None, false),
+                CurveShift::Middle => {
+                    // The curve's point at the piece's middle, as doubles: any finite point is
+                    // sound, and this makes C − o smallest over [a, b].
+                    let a0 = at1(&am, 0, VZ);
+                    let w0 = at1(&wm, 0, IZ).mid();
+                    let o = [a0.x.mid() / w0, a0.y.mid() / w0, a0.z.mid() / w0];
+                    let finite = o.iter().all(|x| x.is_finite());
+                    (finite.then_some(o), finite)
+                }
+            };
+            if let Some([ox, oy, oz]) = about {
+                for (ad, &w) in am.iter_mut().zip(&wm) {
+                    // (A − o w): the homogeneous form of C − o
+                    ad.x = ad.x - Ivl::from(ox) * w;
+                    ad.y = ad.y - Ivl::from(oy) * w;
+                    ad.z = ad.z - Ivl::from(oz) * w;
+                }
+            }
+            let dt = Ivl::new(a, b) - Ivl::from(m);
+            let mut av = vec![VZ; ld + 1];
+            let mut wv = vec![IZ; ld + 1];
+            for d in 0..=ld {
+                let (mut x, mut y, mut z, mut w, mut pwr) = (IZ, IZ, IZ, IZ, Ivl::from(1.0));
+                let mut f = 1.0_f64;
+                for j in d..=p {
+                    if j > d {
+                        pwr = pwr * dt;
+                        f *= (j - d) as f64;
+                    }
+                    let c = pwr * (Ivl::from(1.0) / Ivl::from(f));
+                    let aj = at1(&am, j, VZ);
+                    x = x + aj.x * c;
+                    y = y + aj.y * c;
+                    z = z + aj.z * c;
+                    w = w + at1(&wm, j, IZ) * c;
+                }
+                if let (Some(ad), Some(wd)) = (av.get_mut(d), wv.get_mut(d)) {
+                    *ad = V3 { x, y, z };
+                    *wd = w;
+                }
+            }
+            let w0 = at1(&wv, 0, IZ);
+            let mut cv = vec![VZ; ld + 1];
+            for d in 0..=ld {
+                let mut v = at1(&av, d, VZ);
+                let mut c = 1.0_f64;
+                for i in 1..=d {
+                    c = c * (d - i + 1) as f64 / i as f64;
+                    let wi = at1(&wv, i, IZ);
+                    let cdi = at1(&cv, d - i, VZ);
+                    v.x = v.x - Ivl::from(c) * wi * cdi.x;
+                    v.y = v.y - Ivl::from(c) * wi * cdi.y;
+                    v.z = v.z - Ivl::from(c) * wi * cdi.z;
+                }
+                if let Some(cd) = cv.get_mut(d) {
+                    *cd = V3 {
+                        x: v.x / w0,
+                        y: v.y / w0,
+                        z: v.z / w0,
+                    };
+                }
+            }
+            if let (true, Some([ox, oy, oz])) = (add_back, about) {
+                // C = (C − o) + o, rounded outward
+                if let Some(c0) = cv.first_mut() {
+                    c0.x = c0.x + Ivl::from(ox);
+                    c0.y = c0.y + Ivl::from(oy);
+                    c0.z = c0.z + Ivl::from(oz);
+                }
+            }
+            for (r, c) in rd.iter_mut().zip(&cv) {
+                if first {
+                    *r = *c;
+                } else {
+                    *r = v_hull(*r, *c);
+                }
+            }
+            first = false;
+        }
+        if first {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::SectionDegenerate(SectionDegeneracy::NoSpanCoversInterval),
+            ));
+        }
+        Ok(rd)
+    }
+
+    /// The kept reciprocals of the knot spans and of the weight, the Taylor steps formed once and
+    /// the shared `c w_i` leave every bound's bits: rational curves of degrees on both sides of
+    /// each scratch size, orders 0 to 3, each shift, over intervals inside a span, across a knot,
+    /// at a point and on a fixed piece.
+    #[test]
+    fn derivs_over_matches_the_loop_that_divides_each_time_bit_for_bit() {
+        for p in [1_usize, 2, 3, 4, 7, 8, 9, 10] {
+            let n = p + 3;
+            let mut u = vec![0.0; p + 1];
+            u.extend([0.3, 0.55]);
+            u.extend(std::iter::repeat_n(1.0, p + 1));
+            let mut pw = Vec::new();
+            for i in 0..n {
+                let t = i as f64 / (n - 1) as f64;
+                let w = [1.0, 0.75, 1.3][i % 3];
+                pw.extend([(3.0 * t - 1.0) * w, t * t * w, (0.2 - 0.7 * t) * w, w]);
+            }
+            let cn = NurbsCurve { p, n, u, pw };
+            let cases = [
+                (Ivl::new(0.35, 0.5), None),
+                (Ivl::new(0.2, 0.7), None),
+                (Ivl::from(0.55), None),
+                (Ivl::new(0.25, 0.4), Some(p + 1)),
+            ];
+            let shifts = [
+                CurveShift::None,
+                CurveShift::About([0.4, 0.2, 0.1]),
+                CurveShift::Middle,
+            ];
+            for (s, piece) in cases {
+                for (which, &shift) in shifts.iter().enumerate() {
+                    for ld in 0..=3 {
+                        let got = derivs_over(&cn, s, ld, piece, shift).unwrap();
+                        let want = reference_derivs_over(&cn, s, ld, piece, shift).unwrap();
+                        assert_eq!(got.len(), want.len());
+                        for (order, (g, w)) in got.iter().zip(&want).enumerate() {
+                            for (g, w) in [(g.x, w.x), (g.y, w.y), (g.z, w.z)] {
+                                assert!(g.is_finite());
+                                assert_eq!(
+                                    (g.lo.to_bits(), g.hi.to_bits()),
+                                    (w.lo.to_bits(), w.hi.to_bits()),
+                                    "p={p} {s:?} {piece:?} shift {which} ld={ld} order {order}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn stack_and_heap_derivs_over_cover_exact_points() {
         use crate::nurbs::crv_basic::Curve as NurbCurve;
