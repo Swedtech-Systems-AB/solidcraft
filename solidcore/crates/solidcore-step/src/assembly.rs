@@ -3148,8 +3148,8 @@ impl<'t> Assembly<'t> {
             let mut cloned = ed.clone();
             cloned.vertices = [*vert_to_local.get(&ev0)?, *vert_to_local.get(&ev1)?];
             mini.edges.push(cloned);
-            if self.raised_edges.contains(&ge) {
-                mini.raised_edges.insert(le);
+            if let Some(&largest) = self.raised_edges.get(&ge) {
+                mini.raised_edges.insert(le, largest);
             }
             edge_to_local.insert(ge, le);
             local_to_edge.push(ge);
@@ -3178,7 +3178,7 @@ impl<'t> Assembly<'t> {
         let mut seen_edges = Vec::new();
         for &ge in &local_to_edge {
             let ed = self.edges.get(ge as usize)?;
-            seen_edges.push((ge, ed.tolerance, ed.pcurve_tolerance, ed.interval, self.raised_edges.contains(&ge)));
+            seen_edges.push((ge, ed.tolerance, ed.pcurve_tolerance, ed.interval, self.raised_edges.get(&ge).copied()));
         }
         let mut seen_verts = Vec::new();
         for &gv in &local_to_vert {
@@ -3209,7 +3209,7 @@ impl<'t> Assembly<'t> {
             let Some(ed) = self.edges.get(ge as usize) else {
                 return false;
             };
-            if ed.tolerance != tol || ed.interval != ivl || self.raised_edges.contains(&ge) != raised {
+            if ed.tolerance != tol || ed.interval != ivl || self.raised_edges.contains_key(&ge) != raised.is_some() {
                 return false;
             }
             if ed.pcurve_tolerance != pc_tol {
@@ -3524,7 +3524,7 @@ impl<'t> Assembly<'t> {
                     {
                         let mut body = ahead.write().unwrap_or_else(PoisonError::into_inner);
                         for &(e, tol, _pc_tol, raised) in &spec.edge_updates {
-                            let hard = body.edges.get(e as usize).is_none_or(|ed| tol > ed.tolerance) || body.raised_edges.contains(&e) != raised;
+                            let hard = body.edges.get(e as usize).is_none_or(|ed| tol > ed.tolerance) || body.raised_edges.contains_key(&e) != raised.is_some();
                             working.changed_edges.push((e, hard));
                         }
                         for &(v, tol) in &spec.vertex_updates {
@@ -3641,7 +3641,7 @@ impl<'t> Assembly<'t> {
         let (edges, verts) = self.face_edge_vertex_ids(fi);
         let edges = edges.into_iter().filter_map(|e| {
             let ed = self.edges.get(e as usize)?;
-            Some((e, ed.tolerance, ed.pcurve_tolerance, ed.interval, self.raised_edges.contains(&e)))
+            Some((e, ed.tolerance, ed.pcurve_tolerance, ed.interval, self.raised_edges.contains_key(&e)))
         });
         let verts = verts.into_iter().filter_map(|v| Some((v, self.vertices.get(v as usize)?.tolerance)));
         (edges.collect(), verts.collect())
@@ -3679,10 +3679,11 @@ impl<'t> Assembly<'t> {
                 ed.tolerance = ed.tolerance.max(tol);
                 ed.pcurve_tolerance = ed.pcurve_tolerance.max(pc_tol);
             }
-            if raised {
-                self.raised_edges.insert(e);
-            } else {
-                self.raised_edges.remove(&e);
+            // An edge raised before a face is worked out stays raised by it ([`Self::cover_edge`]'s
+            // callers take back only what they added), so the face adds its gaps to the largest.
+            if let Some(gap) = raised {
+                let largest = self.raised_edges.entry(e).or_insert(gap);
+                *largest = largest.max(gap);
             }
         }
         for &(v, tol) in &spec.vertex_updates {
@@ -3835,7 +3836,7 @@ type WorkedOut = Option<Option<SpeculativeFacePcurves>>;
 struct OneFace<'t> {
     mini: Assembly<'t>,
     plane: bool,
-    seen_edges: Vec<(u32, f64, f64, [f64; 2], bool)>,
+    seen_edges: Vec<(u32, f64, f64, [f64; 2], Option<f64>)>,
     seen_verts: Vec<(u32, f64, P3)>,
 }
 
@@ -3871,7 +3872,7 @@ impl OneFace<'_> {
             if after.interval != interval {
                 return None;
             }
-            let raised = mini.raised_edges.contains(&(u32::try_from(le).ok()?));
+            let raised = mini.raised_edges.get(&(u32::try_from(le).ok()?)).copied();
             if after.tolerance != tol || after.pcurve_tolerance != pc_tol || raised != before_raised {
                 edge_updates.push((ge, after.tolerance, after.pcurve_tolerance, raised));
             }
@@ -3912,10 +3913,10 @@ impl OneFace<'_> {
 struct SpeculativeFacePcurves {
     result: R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>,
     updated_face: FaceB,
-    seen_edges: Vec<(u32, f64, f64, [f64; 2], bool)>,
+    seen_edges: Vec<(u32, f64, f64, [f64; 2], Option<f64>)>,
     seen_verts: Vec<(u32, f64, P3)>,
     plane_exact_ok: bool,
-    edge_updates: Vec<(u32, f64, f64, bool)>,
+    edge_updates: Vec<(u32, f64, f64, Option<f64>)>,
     vertex_updates: Vec<(u32, f64)>,
     reseamed: bool,
     patches_extended: usize,

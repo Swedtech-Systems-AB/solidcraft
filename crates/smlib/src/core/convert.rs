@@ -2861,7 +2861,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 }
             } else if ty == SURFACE_CYLINDER_I && !f.0.preserve_thread_cylinders {
                 // a cylinder the test found off its written one by rounding: the written one (#29904)
-                found.map(|cylinder| written_cylinder_unless_found_is_it(k, f, j_cyl, &nurbs, cylinder)).transpose()?
+                found.map(|cylinder| written_cylinder_unless_found_is_it(wk, f, job.j_cyl, &nurbs, cylinder)).transpose()?
             } else {
                 found
             };
