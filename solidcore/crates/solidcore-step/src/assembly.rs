@@ -3524,7 +3524,8 @@ impl<'t> Assembly<'t> {
                     {
                         let mut body = ahead.write().unwrap_or_else(PoisonError::into_inner);
                         for &(e, tol, _pc_tol, raised) in &spec.edge_updates {
-                            let hard = body.edges.get(e as usize).is_none_or(|ed| tol > ed.tolerance) || body.raised_edges.contains_key(&e) != raised.is_some();
+                            let hard = body.edges.get(e as usize).is_none_or(|ed| tol > ed.tolerance)
+                                || body.raised_edges.contains_key(&e) != raised.is_some();
                             working.changed_edges.push((e, hard));
                         }
                         for &(v, tol) in &spec.vertex_updates {
