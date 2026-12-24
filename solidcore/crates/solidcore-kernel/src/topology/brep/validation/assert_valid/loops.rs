@@ -359,6 +359,7 @@ mod tests {
                 index: &index,
                 edge_sets: super::super::edge::EdgeSets::default(),
                 net_gaps: super::super::NetGapCache::default(),
+                face_surfaces: super::super::FaceSurfaceCache::default(),
             };
             format!("{:?}", loop_(k, &mut b, &mut cx, l, pre))
         };
