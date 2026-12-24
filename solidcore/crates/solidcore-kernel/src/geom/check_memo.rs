@@ -1779,7 +1779,7 @@ mod tests {
         begin(&k, stars(&found));
         end(&k, true, false, Some(&stars(&left)));
 
-        let round = crate::topology::vertex::faces(&found, v, None).unwrap();
+        let round = crate::topology::vertex::faces(&found, v).unwrap();
         assert_eq!(round.len(), 3);
         begin(&k, stars(&found));
         for &f in found.face_list() {
