@@ -69,6 +69,12 @@ impl Brep {
         core::mass_properties(self.core(), relative_accuracy)
     }
 
+    /// [`Brep::mass_properties`], also returning the exact tight bounding box computed during the
+    /// estimate so callers needing both avoid a second tight-box pass.
+    pub fn mass_properties_with_bounds(&self, relative_accuracy: f64) -> Result<(MassProperties, Option<([f64; 3], [f64; 3])>)> {
+        core::mass_properties_with_bounds(self.core(), relative_accuracy)
+    }
+
     /// Whether the body surely encloses a positive volume, decided at a fraction of
     /// [`Brep::mass_properties`]' work and leaving on the body what that leaves. `false` says
     /// nothing (a thin shell, a body turned inside out): [`Brep::mass_properties`] then decides.

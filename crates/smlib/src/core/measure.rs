@@ -41,6 +41,13 @@ pub(crate) fn mass_properties(body: &Body, relative_accuracy: f64) -> Result<Mas
     Ok(MassProperties { area: m.area, volume: m.volume, centroid: m.centroid, moments: m.moments, products: m.products })
 }
 
+/// [`mass_properties`], also returning the exact tight bounding box computed during the estimate.
+pub(crate) fn mass_properties_with_bounds(body: &Body, relative_accuracy: f64) -> Result<(MassProperties, Option<([f64; 3], [f64; 3])>)> {
+    let accuracy = accuracy(relative_accuracy)?;
+    let (m, bounds) = ops_as("mass_properties", &[("brep", body)], measure_error, || body.mass_properties_with_bounds(accuracy))?;
+    Ok((MassProperties { area: m.area, volume: m.volume, centroid: m.centroid, moments: m.moments, products: m.products }, bounds))
+}
+
 /// Whether the body surely encloses a positive volume ([`Body::clearly_encloses_volume`]).
 pub(crate) fn clearly_encloses_volume(body: &Body) -> Result<bool> {
     ops_as("clearly_encloses_volume", &[("brep", body)], measure_error, || body.clearly_encloses_volume())

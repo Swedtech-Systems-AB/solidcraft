@@ -241,6 +241,169 @@ pub(crate) fn ders_basis_into<T: GnScalar>(
     ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
 }
 
+/// The outward-rounded reciprocal [`Ivl`] division multiplies by, `None` where the divisor
+/// reaches 0 (the quotient is then the whole line).
+#[inline]
+fn ivl_reciprocal(d: Ivl) -> Option<Ivl> {
+    (d.lo > 0.0 || d.hi < 0.0).then(|| Ivl::checked(1.0 / d.hi, 1.0 / d.lo))
+}
+
+/// `num / d` from [`ivl_reciprocal`] of `d`, bit for bit what [`Ivl`]'s division gives.
+#[inline]
+fn ivl_mul_recip(num: Ivl, inv: Option<Ivl>) -> Ivl {
+    match inv {
+        Some(r) => num * r,
+        None => Ivl::whole(),
+    }
+}
+
+/// [`ders_basis_with_scratch`] over intervals, each knot-span denominator's reciprocal
+/// (`inv`, of `ndu`'s layout) formed once where the recurrence divides by it `d + 1` times:
+/// the same bits with far fewer divisions and widenings.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ders_basis_ivl_with_scratch(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: Ivl,
+    d: usize,
+    ndu: &mut [Ivl],
+    inv: &mut [Option<Ivl>],
+    left: &mut [Ivl],
+    right: &mut [Ivl],
+    a: &mut [Ivl],
+    out: &mut [Ivl],
+) {
+    let stride = p + 1;
+    let ki = k as isize;
+    let at = |s: &[Ivl], idx: usize| s.get(idx).copied().unwrap_or(IZ);
+    // (a denominator outside the table reads 0, as `ndu` does: no reciprocal)
+    let inv_at = |s: &[Option<Ivl>], idx: usize| s.get(idx).copied().flatten();
+    let set = |s: &mut [Ivl], idx: usize, v: Ivl| {
+        if let Some(slot) = s.get_mut(idx) {
+            *slot = v;
+        }
+    };
+    set(ndu, 0, Ivl::from(1.0));
+    for j in 1..=p {
+        let ji = j as isize;
+        set(left, j, x - Ivl::from(knot(u, ki + 1 - ji)));
+        set(right, j, Ivl::from(knot(u, ki + ji)) - x);
+        let mut saved = IZ;
+        for r in 0..j {
+            let ri = r as isize;
+            // the knots are exact: their difference is rounded outward, never as a double
+            // first (#2559)
+            let denom = Ivl::from(knot(u, ki + ri + 1)) - Ivl::from(knot(u, ki + 1 - ji + ri));
+            set(ndu, j * stride + r, denom);
+            let recip = ivl_reciprocal(denom);
+            if let Some(slot) = inv.get_mut(j * stride + r) {
+                *slot = recip;
+            }
+            let temp = ivl_mul_recip(at(ndu, r * stride + (j - 1)), recip);
+            set(ndu, r * stride + j, saved + at(right, r + 1) * temp);
+            saved = at(left, j - r) * temp;
+        }
+        set(ndu, j * stride + j, saved);
+    }
+    for j in 0..=p {
+        set(out, j, at(ndu, j * stride + p));
+    }
+    let du = d.min(p);
+    for r in 0..=p {
+        let (mut s1, mut s2) = (0usize, 1usize);
+        set(a, 0, Ivl::from(1.0));
+        for kk in 1..=du {
+            let mut dd = IZ;
+            let rk = r as isize - kk as isize;
+            let pk = p - kk;
+            if r >= kk {
+                let rku = rk as usize;
+                let v = ivl_mul_recip(at(a, s1 * stride), inv_at(inv, (pk + 1) * stride + rku));
+                set(a, s2 * stride, v);
+                dd = v * at(ndu, rku * stride + pk);
+            }
+            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
+            let j2 = if (r as isize) - 1 <= pk as isize {
+                kk - 1
+            } else {
+                p - r
+            };
+            for j in j1..=j2 {
+                let rkj = (rk + j as isize) as usize;
+                let v = ivl_mul_recip(
+                    at(a, s1 * stride + j) - at(a, s1 * stride + (j - 1)),
+                    inv_at(inv, (pk + 1) * stride + rkj),
+                );
+                set(a, s2 * stride + j, v);
+                dd = dd + v * at(ndu, rkj * stride + pk);
+            }
+            if r <= pk {
+                let v = ivl_mul_recip(
+                    IZ - at(a, s1 * stride + (kk - 1)),
+                    inv_at(inv, (pk + 1) * stride + r),
+                );
+                set(a, s2 * stride + kk, v);
+                dd = dd + v * at(ndu, r * stride + pk);
+            }
+            set(out, kk * stride + r, dd);
+            core::mem::swap(&mut s1, &mut s2);
+        }
+    }
+    let mut f = p as f64;
+    for kk in 1..=du {
+        let tf = Ivl::from(f);
+        let row = kk * stride;
+        for j in 0..=p {
+            let v = at(out, row + j) * tf;
+            set(out, row + j, v);
+        }
+        f *= (p - kk) as f64;
+    }
+}
+
+/// [`ders_basis_into`] over intervals through [`ders_basis_ivl_with_scratch`]: the same bits.
+pub(crate) fn ders_basis_ivl_into_slice(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: Ivl,
+    d: usize,
+    out: &mut [Ivl],
+) {
+    const DIM: usize = 4;
+    let stride = p + 1;
+    let total = (d + 1) * stride;
+    if let Some(slice) = out.get_mut(..total) {
+        slice.fill(IZ);
+    } else {
+        out.fill(IZ);
+    }
+    if p < DIM {
+        let (mut ndu, mut inv) = ([IZ; DIM * DIM], [None; DIM * DIM]);
+        let (mut left, mut right, mut a) = ([IZ; DIM], [IZ; DIM], [IZ; 2 * DIM]);
+        ders_basis_ivl_with_scratch(
+            u, k, p, x, d, &mut ndu, &mut inv, &mut left, &mut right, &mut a, out,
+        );
+    } else if p <= MAX_STACK_DEG {
+        let mut ndu = [IZ; MAX_STACK_DIM * MAX_STACK_DIM];
+        let mut inv = [None; MAX_STACK_DIM * MAX_STACK_DIM];
+        let (mut left, mut right) = ([IZ; MAX_STACK_DIM], [IZ; MAX_STACK_DIM]);
+        let mut a = [IZ; 2 * MAX_STACK_DIM];
+        ders_basis_ivl_with_scratch(
+            u, k, p, x, d, &mut ndu, &mut inv, &mut left, &mut right, &mut a, out,
+        );
+    } else {
+        let (mut ndu, mut inv) = (vec![IZ; stride * stride], vec![None; stride * stride]);
+        let (mut left, mut right) = (vec![IZ; stride], vec![IZ; stride]);
+        let mut a = vec![IZ; 2 * stride];
+        ders_basis_ivl_with_scratch(
+            u, k, p, x, d, &mut ndu, &mut inv, &mut left, &mut right, &mut a, out,
+        );
+    }
+}
+
 /// Flat matrix version of the station's `ders_basis`, returning `ders.at(r, j)` for
 /// `0 <= r <= d`, `0 <= j <= p` without allocating a `Vec<Vec<T>>`.
 #[must_use]
@@ -458,7 +621,7 @@ enum CurveShift {
 }
 
 /// Evaluates one span `[a, b]` of [`derivs_over`] using caller-supplied scratch slices
-/// (`nb` of len >= `(p+1)^2`, `am`/`wm` >= `p+1`, `av`/`wv`/`cv` >= `ld+1`).
+/// (`nb` of len >= `(p+1)^2`, `am`/`wm`/`steps` >= `p+1`, `av`/`wv`/`cv` >= `ld+1`).
 #[allow(clippy::too_many_arguments)]
 fn derivs_over_span_with_scratch(
     cn: &NurbsCurve,
@@ -473,6 +636,7 @@ fn derivs_over_span_with_scratch(
     av: &mut [V3<Ivl>],
     wv: &mut [Ivl],
     cv: &mut [V3<Ivl>],
+    steps: &mut [Ivl],
     rd: &mut [V3<Ivl>],
     first: &mut bool,
 ) {
@@ -482,7 +646,7 @@ fn derivs_over_span_with_scratch(
     // over [a, b] are its Taylor polynomials at the middle m, from exact point
     // derivatives (rounding only)
     let m = 0.5 * (a + b);
-    ders_basis_into(&cn.u, k, p, Ivl::from(m), p, nb);
+    ders_basis_ivl_into_slice(&cn.u, k, p, Ivl::from(m), p, nb);
     for d in 0..=p {
         let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
         let row = d * stride;
@@ -541,15 +705,19 @@ fn derivs_over_span_with_scratch(
         }
     }
     let dt = Ivl::new(a, b) - Ivl::from(m);
+    // `dt^s / s!` for `s = 0..=p`, formed once for the span's every order `d` (`s = j - d`)
+    let (mut pwr, mut f) = (Ivl::from(1.0), 1.0_f64);
+    for (s, slot) in steps.iter_mut().take(stride).enumerate() {
+        if s > 0 {
+            pwr = pwr * dt;
+            f *= s as f64;
+        }
+        *slot = pwr * (Ivl::from(1.0) / Ivl::from(f));
+    }
     for d in 0..=ld {
-        let (mut x, mut y, mut z, mut w, mut pwr) = (IZ, IZ, IZ, IZ, Ivl::from(1.0));
-        let mut f = 1.0_f64;
+        let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
         for j in d..=p {
-            if j > d {
-                pwr = pwr * dt;
-                f *= (j - d) as f64;
-            }
-            let c = pwr * (Ivl::from(1.0) / Ivl::from(f));
+            let c = steps.get(j - d).copied().unwrap_or(IZ);
             let aj = at1(am, j, VZ);
             x = x + aj.x * c;
             y = y + aj.y * c;
@@ -561,23 +729,23 @@ fn derivs_over_span_with_scratch(
             *wd = w;
         }
     }
-    let w0 = at1(wv, 0, IZ);
+    let inv_w0 = ivl_reciprocal(at1(wv, 0, IZ));
     for d in 0..=ld {
         let mut v = at1(av, d, VZ);
         let mut c = 1.0_f64;
         for i in 1..=d {
             c = c * (d - i + 1) as f64 / i as f64;
-            let wi = at1(wv, i, IZ);
+            let cwi = Ivl::from(c) * at1(wv, i, IZ);
             let cdi = at1(cv, d - i, VZ);
-            v.x = v.x - Ivl::from(c) * wi * cdi.x;
-            v.y = v.y - Ivl::from(c) * wi * cdi.y;
-            v.z = v.z - Ivl::from(c) * wi * cdi.z;
+            v.x = v.x - cwi * cdi.x;
+            v.y = v.y - cwi * cdi.y;
+            v.z = v.z - cwi * cdi.z;
         }
         if let Some(cd) = cv.get_mut(d) {
             *cd = V3 {
-                x: v.x / w0,
-                y: v.y / w0,
-                z: v.z / w0,
+                x: ivl_mul_recip(v.x, inv_w0),
+                y: ivl_mul_recip(v.y, inv_w0),
+                z: ivl_mul_recip(v.z, inv_w0),
             };
         }
     }
@@ -611,38 +779,65 @@ fn derivs_over(
     let k1 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.hi));
     let fixed = piece.is_some();
     let p = cn.p;
+    // The part of span `k` that `s` covers, `None` where it covers none of it.
+    let covered = |k: usize| -> Option<(f64, f64)> {
+        let ki = k as isize;
+        let has_span = knot(&cn.u, ki) < knot(&cn.u, ki + 1);
+        if !has_span {
+            return None; // a knot repeated: no span
+        }
+        let a = if k == p || fixed {
+            s.lo
+        } else {
+            cmax(s.lo, knot(&cn.u, ki))
+        };
+        let b = if k + 1 == cn.n || fixed {
+            s.hi
+        } else {
+            cmin(s.hi, knot(&cn.u, ki + 1))
+        };
+        // an interval that ends on a knot is the span it lies in, not also the next one's
+        // end point
+        (!(a > b || (a == b && s.lo < s.hi))).then_some((a, b))
+    };
+    // No span covered: refused before any scratch is sized from the curve's degree (a curve's
+    // fields are public, so its degree is checked only for the spans it has).
+    if !(k0..=k1).any(|k| covered(k).is_some()) {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::SectionDegenerate(SectionDegeneracy::NoSpanCoversInterval),
+        ));
+    }
+    let past_scratch = || {
+        SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why:
+                    "the curve's degree or the derivative order is past what its scratch can hold: \
+                      a B-spline curve the kernel holds has more control points than its degree",
+            },
+        )
+    };
+    let sizes = p
+        .checked_add(1)
+        .and_then(|stride| Some((stride, stride.checked_mul(stride)?, ld.checked_add(1)?)));
+    let (stride, table, orders) = sizes.ok_or_else(past_scratch)?;
     let mut first = true;
-    let mut rd = vec![VZ; ld + 1];
+    let mut rd = filled(orders, VZ).ok_or_else(past_scratch)?;
 
     let mut run_spans = |nb: &mut [Ivl],
                          am: &mut [V3<Ivl>],
                          wm: &mut [Ivl],
                          av: &mut [V3<Ivl>],
                          wv: &mut [Ivl],
-                         cv: &mut [V3<Ivl>]| {
+                         cv: &mut [V3<Ivl>],
+                         steps: &mut [Ivl]| {
         for k in k0..=k1 {
-            let ki = k as isize;
-            let has_span = knot(&cn.u, ki) < knot(&cn.u, ki + 1);
-            if !has_span {
-                continue; // a knot repeated: no span
-            }
-            let a = if k == p || fixed {
-                s.lo
-            } else {
-                cmax(s.lo, knot(&cn.u, ki))
-            };
-            let b = if k + 1 == cn.n || fixed {
-                s.hi
-            } else {
-                cmin(s.hi, knot(&cn.u, ki + 1))
-            };
-            // an interval that ends on a knot is the span it lies in, not also the next one's
-            // end point
-            if a > b || (a == b && s.lo < s.hi) {
+            let Some((a, b)) = covered(k) else {
                 continue;
-            }
+            };
             derivs_over_span_with_scratch(
-                cn, k, a, b, ld, shift, nb, am, wm, av, wv, cv, &mut rd, &mut first,
+                cn, k, a, b, ld, shift, nb, am, wm, av, wv, cv, steps, &mut rd, &mut first,
             );
         }
     };
@@ -655,7 +850,10 @@ fn derivs_over(
         let mut av = [VZ; DIM];
         let mut wv = [IZ; DIM];
         let mut cv = [VZ; DIM];
-        run_spans(&mut nb, &mut am, &mut wm, &mut av, &mut wv, &mut cv);
+        let mut steps = [IZ; DIM];
+        run_spans(
+            &mut nb, &mut am, &mut wm, &mut av, &mut wv, &mut cv, &mut steps,
+        );
     } else if p <= MAX_STACK_DEG && ld <= MAX_STACK_DEG {
         let mut nb = [IZ; MAX_STACK_DIM * MAX_STACK_DIM];
         let mut am = [VZ; MAX_STACK_DIM];
@@ -663,25 +861,32 @@ fn derivs_over(
         let mut av = [VZ; MAX_STACK_DIM];
         let mut wv = [IZ; MAX_STACK_DIM];
         let mut cv = [VZ; MAX_STACK_DIM];
-        run_spans(&mut nb, &mut am, &mut wm, &mut av, &mut wv, &mut cv);
+        let mut steps = [IZ; MAX_STACK_DIM];
+        run_spans(
+            &mut nb, &mut am, &mut wm, &mut av, &mut wv, &mut cv, &mut steps,
+        );
     } else {
-        let stride = p + 1;
-        let mut nb = vec![IZ; stride * stride];
-        let mut am = vec![VZ; stride];
-        let mut wm = vec![IZ; stride];
-        let mut av = vec![VZ; ld + 1];
-        let mut wv = vec![IZ; ld + 1];
-        let mut cv = vec![VZ; ld + 1];
-        run_spans(&mut nb, &mut am, &mut wm, &mut av, &mut wv, &mut cv);
-    }
-
-    if first {
-        return Err(SolidError::blend(
-            OP,
-            BlendFailure::SectionDegenerate(SectionDegeneracy::NoSpanCoversInterval),
-        ));
+        let mut nb = filled(table, IZ).ok_or_else(past_scratch)?;
+        let mut am = filled(stride, VZ).ok_or_else(past_scratch)?;
+        let mut wm = filled(stride, IZ).ok_or_else(past_scratch)?;
+        let mut av = filled(orders, VZ).ok_or_else(past_scratch)?;
+        let mut wv = filled(orders, IZ).ok_or_else(past_scratch)?;
+        let mut cv = filled(orders, VZ).ok_or_else(past_scratch)?;
+        let mut steps = filled(stride, IZ).ok_or_else(past_scratch)?;
+        run_spans(
+            &mut nb, &mut am, &mut wm, &mut av, &mut wv, &mut cv, &mut steps,
+        );
     }
     Ok(rd)
+}
+
+/// `n` copies of `x`, `None` where no allocation holds them (a curve's fields are public, so
+/// its degree and the order asked for can be any number).
+fn filled<T: Copy>(n: usize, x: T) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, x);
+    Some(v)
 }
 
 #[cfg(test)]
@@ -725,6 +930,271 @@ mod tests {
             let centred = curve_derivs_over_centred(&cn, Ivl::new(0.1, 0.4), d, None).unwrap();
             assert_eq!(centred.len(), d + 1);
             assert!(centred[0].x.is_finite() && centred[1].x.lo > 0.0);
+        }
+    }
+
+    /// The interval basis multiplies by reciprocals formed once; the shared recurrence divides
+    /// each time. Their bits agree, a reciprocal not formed (a divisor reaching 0) included.
+    #[test]
+    fn interval_ders_basis_matches_the_shared_recurrence_bit_for_bit() {
+        // (degrees 1 to 3 and 4 to 8 on the stack, 9 on the heap)
+        for p in [1_usize, 2, 3, 5, 7, 8, 9] {
+            let n = p + 3;
+            let mut u = vec![0.0; p + 1];
+            for i in 1..(n - p) {
+                u.push(i as f64 / (n - p) as f64);
+            }
+            u.extend(std::iter::repeat_n(1.0, p + 1));
+            for &t in &[0.125, 0.4, 0.73, 0.99] {
+                let sp = span(&u, p, n, t);
+                let expected = ders_basis_flat(&u, sp, p, Ivl::from(t), p);
+                let mut got_ivl = vec![IZ; (p + 1) * (p + 1)];
+                ders_basis_ivl_into_slice(&u, sp, p, Ivl::from(t), p, &mut got_ivl);
+                for (a, b) in got_ivl.iter().zip(&expected.data) {
+                    assert_eq!(a.lo.to_bits(), b.lo.to_bits(), "ivl p={p} t={t}");
+                    assert_eq!(a.hi.to_bits(), b.hi.to_bits(), "ivl p={p} t={t}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_and_heap_derivs_over_cover_exact_points() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let about = [0.4, 0.2, 0.1];
+        let hull_slice = |vals: &[f64]| -> Ivl {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &v in vals {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            Ivl::new(lo, hi)
+        };
+        let samples = [0.2, 0.3, 0.45, 0.5, 0.55, 0.65, 0.7];
+        for p in [1_usize, 3, 7, 8] {
+            let n = p + 2;
+            let mut u = vec![0.0; p + 1];
+            u.push(0.5);
+            u.extend(std::iter::repeat_n(1.0, p + 1));
+            let mut pw = Vec::with_capacity(4 * n);
+            let mut cpts = Vec::with_capacity(n);
+            let mut euclid = [
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            ];
+            let mut a0 = [
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            ];
+            let mut w0 = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = i as f64 / (n - 1) as f64;
+                let w = 1.0 + 0.1 * (i % 3) as f64;
+                let pt = [t, t * t, 0.25 * t];
+                pw.extend_from_slice(&[pt[0] * w, pt[1] * w, pt[2] * w, w]);
+                cpts.push(CPoint::new(pt[0] * w, pt[1] * w, pt[2] * w, w));
+                for axis in 0..3 {
+                    euclid[axis].push(pt[axis]);
+                    a0[axis].push(pt[axis] * w);
+                }
+                w0.push(w);
+            }
+            // Control-point hull and rational hodograph hulls (1st and 2nd derivatives).
+            let h0: [Ivl; 3] = core::array::from_fn(|axis| hull_slice(&euclid[axis]));
+            let h0_about: [Ivl; 3] = core::array::from_fn(|axis| {
+                Ivl::new(h0[axis].lo - about[axis], h0[axis].hi - about[axis])
+            });
+            let wh0 = hull_slice(&w0);
+            let mut a1 = [Vec::new(), Vec::new(), Vec::new()];
+            let mut w1 = Vec::new();
+            for i in 0..(n - 1) {
+                let denom = u[i + p + 1] - u[i + 1];
+                let scale = p as f64 / denom;
+                for axis in 0..3 {
+                    a1[axis].push((a0[axis][i + 1] - a0[axis][i]) * scale);
+                }
+                w1.push((w0[i + 1] - w0[i]) * scale);
+            }
+            let ha1: [Ivl; 3] = core::array::from_fn(|axis| hull_slice(&a1[axis]));
+            let wh1 = hull_slice(&w1);
+            let h1: [Ivl; 3] = core::array::from_fn(|axis| (ha1[axis] - wh1 * h0[axis]) / wh0);
+            let (ha2, wh2) = if p >= 2 {
+                let mut a2 = [Vec::new(), Vec::new(), Vec::new()];
+                let mut w2 = Vec::new();
+                for i in 0..(n - 2) {
+                    let denom = u[i + p + 1] - u[i + 2];
+                    let scale = (p - 1) as f64 / denom;
+                    for axis in 0..3 {
+                        a2[axis].push((a1[axis][i + 1] - a1[axis][i]) * scale);
+                    }
+                    w2.push((w1[i + 1] - w1[i]) * scale);
+                }
+                (
+                    core::array::from_fn(|axis| hull_slice(&a2[axis])),
+                    hull_slice(&w2),
+                )
+            } else {
+                ([Ivl::from(0.0); 3], Ivl::from(0.0))
+            };
+            let h2: [Ivl; 3] = core::array::from_fn(|axis| {
+                (ha2[axis] - Ivl::from(2.0) * wh1 * h1[axis] - wh2 * h0[axis]) / wh0
+            });
+
+            let cn = NurbsCurve {
+                p,
+                n,
+                u: u.clone(),
+                pw,
+            };
+            let curve = BSplineCurve::from_nurb(NurbCurve::new(cpts, p, u).unwrap(), 3, true);
+            let d_mid = curve_derivs_over(&cn, Ivl::new(0.2, 0.7), 2, None).unwrap();
+            let d_about = curve_derivs_over_about(&cn, Ivl::new(0.2, 0.7), 2, None, about).unwrap();
+            assert_eq!(d_mid.len(), 3);
+            assert_eq!(d_about.len(), 3);
+            let hulls_mid = [h0, h1, h2];
+            let hulls_about = [h0_about, h1, h2];
+            for (name, derivs, hulls) in [
+                ("d_mid", &d_mid, &hulls_mid),
+                ("d_about", &d_about, &hulls_about),
+            ] {
+                for (ord, (v, hull)) in derivs.iter().zip(hulls).enumerate() {
+                    for (axis, ivl) in [v.x, v.y, v.z].into_iter().enumerate() {
+                        assert!(
+                            ivl.is_finite(),
+                            "{name}[{ord}][{axis}] not finite for p={p}"
+                        );
+                        let width = ivl.hi - ivl.lo;
+                        let hull_width = hull[axis].hi - hull[axis].lo;
+                        assert!(
+                            width <= hull_width,
+                            "{name}[{ord}][{axis}] width {width} exceeds hull width {hull_width} \
+                             for p={p}: {ivl:?} vs {:?}",
+                            hull[axis]
+                        );
+                    }
+                }
+            }
+            // Tightness (not soundness) check on the narrower interior subinterval `[0.35, 0.65]`
+            // (still spanning interior knot 0.5): wider intervals such as `[0.2, 0.7]` can widen
+            // past the global control-point/hodograph hull due to interval-arithmetic dependency,
+            // whereas on `[0.35, 0.65]` positions stay within the (shifted) control-point hull
+            // and derivatives stay within the rational hodograph hulls. Soundness is checked
+            // separately below via exact `BSplineCurve::evaluate` containment across `[0.2, 0.7]`.
+            let inner_mid = curve_derivs_over(&cn, Ivl::new(0.35, 0.65), 2, None).unwrap();
+            let inner_about =
+                curve_derivs_over_about(&cn, Ivl::new(0.35, 0.65), 2, None, about).unwrap();
+            for (name, derivs, hulls) in [
+                ("inner_mid", &inner_mid, &hulls_mid),
+                ("inner_about", &inner_about, &hulls_about),
+            ] {
+                for (ord, (v, hull)) in derivs.iter().zip(hulls).enumerate() {
+                    for (axis, ivl) in [v.x, v.y, v.z].into_iter().enumerate() {
+                        assert!(
+                            hull[axis].lo <= ivl.lo && ivl.hi <= hull[axis].hi,
+                            "{name}[{ord}][{axis}] escaped hull for p={p}: {ivl:?} not in {:?}",
+                            hull[axis]
+                        );
+                    }
+                }
+            }
+            let mut saw_nonzero_pos = false;
+            let mut saw_nonzero_d1 = false;
+            let mut saw_nonzero_d2 = false;
+            for &t in &samples {
+                let sides: &[bool] = if t == 0.5 { &[true, false] } else { &[true] };
+                for &from_left in sides {
+                    let exact = curve.evaluate(t, 2, from_left, false).unwrap();
+                    if exact[0].length() > 1e-3 {
+                        saw_nonzero_pos = true;
+                    }
+                    if exact[1].length() > 1e-3 {
+                        saw_nonzero_d1 = true;
+                    }
+                    if exact[2].length() > 1e-3 {
+                        saw_nonzero_d2 = true;
+                    }
+                    for ord in 0..=2 {
+                        let e = exact[ord];
+                        let m = d_mid[ord];
+                        assert!(
+                            m.x.lo <= e.x && e.x <= m.x.hi,
+                            "d_mid[{ord}].x missed {e:?} at p={p} t={t}: {m:?}"
+                        );
+                        assert!(
+                            m.y.lo <= e.y && e.y <= m.y.hi,
+                            "d_mid[{ord}].y missed {e:?} at p={p} t={t}: {m:?}"
+                        );
+                        assert!(
+                            m.z.lo <= e.z && e.z <= m.z.hi,
+                            "d_mid[{ord}].z missed {e:?} at p={p} t={t}: {m:?}"
+                        );
+                        let (ax, ay, az) = if ord == 0 {
+                            (e.x - about[0], e.y - about[1], e.z - about[2])
+                        } else {
+                            (e.x, e.y, e.z)
+                        };
+                        let a = d_about[ord];
+                        assert!(
+                            a.x.lo <= ax && ax <= a.x.hi,
+                            "d_about[{ord}].x missed ({ax},{ay},{az}) at p={p} t={t}: {a:?}"
+                        );
+                        assert!(
+                            a.y.lo <= ay && ay <= a.y.hi,
+                            "d_about[{ord}].y missed ({ax},{ay},{az}) at p={p} t={t}: {a:?}"
+                        );
+                        assert!(
+                            a.z.lo <= az && az <= a.z.hi,
+                            "d_about[{ord}].z missed ({ax},{ay},{az}) at p={p} t={t}: {a:?}"
+                        );
+                    }
+                }
+            }
+            assert!(saw_nonzero_pos && saw_nonzero_d1, "p={p}");
+            if p >= 2 {
+                assert!(saw_nonzero_d2, "p={p}");
+            }
+        }
+    }
+
+    /// A curve's fields are public: a degree no scratch can hold is refused with the curve's
+    /// other faults. Where no span covers the interval that is the answer, whatever the degree;
+    /// where one does, the degree is refused, never a panic sizing its scratch.
+    #[test]
+    fn a_degree_past_the_scratch_is_refused_after_the_spans() {
+        let no_span = NurbsCurve {
+            p: usize::MAX - 1,
+            n: 0,
+            u: Vec::new(),
+            pw: Vec::new(),
+        };
+        let err = curve_derivs_over(&no_span, Ivl::new(0.0, 1.0), 0, Some(0)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(SectionDegeneracy::NoSpanCoversInterval.what()),
+            "{err}"
+        );
+        let spanned = NurbsCurve {
+            p: usize::MAX,
+            n: 0,
+            u: vec![0.0, 1.0],
+            pw: Vec::new(),
+        };
+        let err = curve_derivs_over(&spanned, Ivl::new(0.0, 1.0), 0, Some(0)).unwrap_err();
+        assert!(err.to_string().contains("scratch"), "{err}");
+        let order = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        };
+        // (`usize::MAX` orders have no count, one fewer has a count and no room)
+        for ld in [usize::MAX, usize::MAX - 1] {
+            let err = curve_derivs_over(&order, Ivl::new(0.0, 1.0), ld, None).unwrap_err();
+            assert!(err.to_string().contains("scratch"), "{err}");
         }
     }
 }

@@ -706,9 +706,24 @@ impl Curve {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         Surface::check_curve_evaluation_copy_depth(self, 0)?;
+        Ok(self.detach_copy(true))
+    }
+
+    /// Exact copy keeping this curve's owner and cached edge tolerance (and, when
+    /// `keep_notify_identity` is true, its notification identity) when a copy-on-write
+    /// topology arena detaches from a sharing snapshot.
+    ///
+    /// Safety of calling [`Self::clone_exact_bounded`] without re-checking depth: every curve
+    /// stored in a [`crate::topology::Brep`]'s `edges` or `edgeuses` arena was constructed
+    /// through validated kernel factories or replacement paths bounded by
+    /// `MAX_GEOMETRY_NESTING` (the same invariant relied on by
+    /// [`crate::curve::crv_on_surf::CrvOnSurf::clone_exact_shared`] and [`Clone::clone`]).
+    pub(crate) fn detach_copy(&self, keep_notify_identity: bool) -> Self {
         let mut copy = self.clone_exact_bounded();
-        copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        if keep_notify_identity {
+            copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
+        }
+        copy
     }
 
     /// Exact recursive copy after the caller validates the complete geometry graph.
@@ -1776,6 +1791,19 @@ impl Curve {
         non_zero_tangents: bool,
         out: &mut [Vec3],
     ) -> Result<()> {
+        if let CurveKind::Line(l) = &self.kind {
+            let num_derivs = out
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| SolidError::curve(OP_EVAL, CurveFailure::NoEvaluationSlots))?;
+            // Charged first, as `Curve::evaluate` charges: a proof-work kernel stops (and stops
+            // its work) on an order past what it pays for. Then the order limit `Curve::evaluate`
+            // enforces, before anything is written.
+            self.charge_query_evaluation(k, num_derivs, non_zero_tangents)?;
+            crate::curve::check_eval_derivs(num_derivs, OP_EVAL)?;
+            l.evaluate_into(t, num_derivs, out);
+            return Ok(());
+        }
         let base = match &self.kind {
             CurveKind::BSpline(c) => Some(c),
             CurveKind::Hyperbola(c) => Some(c.base()),
@@ -6028,6 +6056,30 @@ mod tests {
                 opt_vectors: &vecs,
             };
             gs_on.solve_it(&req_on, &mut sols_on).unwrap();
+        }
+    }
+
+    #[test]
+    fn evaluate_into_line_matches_evaluate_bit_for_bit() {
+        let k = Kernel::default();
+        let line = Curve::from(Line::from_points(
+            Point3::new(1.25, -2.5, 3.75),
+            Point3::new(11.25, 7.5, -6.25),
+            3,
+        ));
+        for t in [0.0, 0.25, 0.5, 1.0] {
+            for nd in 0..=3 {
+                let want = line.evaluate(&k, t, nd, true, false).unwrap();
+                let mut got = vec![Vec3::new(99.0, 99.0, 99.0); nd + 1];
+                line.evaluate_into(&k, t, true, false, &mut got).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(
+                        [g.x.to_bits(), g.y.to_bits(), g.z.to_bits()],
+                        [w.x.to_bits(), w.y.to_bits(), w.z.to_bits()]
+                    );
+                }
+            }
         }
     }
 }

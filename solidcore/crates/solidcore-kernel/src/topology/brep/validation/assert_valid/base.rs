@@ -320,6 +320,16 @@ impl Index {
         }))
     }
 
+    /// Whether `f` is a face of `b`.
+    pub(super) fn contains_face(&self, b: &Brep, f: FaceId) -> bool {
+        self.contains(b, Owner::FaceList, EntityRef::Face(f))
+    }
+
+    /// Whether `e` is an edge of `b`.
+    pub(super) fn contains_edge(&self, b: &Brep, e: EdgeId) -> bool {
+        self.contains(b, Owner::EdgeList, EntityRef::Edge(e))
+    }
+
     fn contains(&self, b: &Brep, owner: Owner, member: EntityRef) -> bool {
         use EntityRef as E;
         if let Self::Full(full) = self {

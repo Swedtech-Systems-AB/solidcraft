@@ -663,10 +663,16 @@ impl IdentitySlot {
         self.0.as_ref().map(|i| i.value)
     }
 
-    /// The same identity in a second slot, for a [`crate::topology::Snapshot`] that stands
-    /// in for this object while it is not live: the snapshot is only ever put back in
-    /// place of the object ([`crate::topology::Brep::restore`]) or dropped, so no two live
-    /// objects hold one identity.
+    /// The same identity in a second slot, for:
+    /// - a [`crate::topology::Snapshot`] or local rollback log holding a saved copy while it is
+    ///   not live (only ever put back in place of the object via [`crate::topology::Brep::restore`]
+    ///   or dropped), and
+    /// - an owning [`crate::topology::Brep`] detaching its copy-on-write edge/edgeuse arena from
+    ///   a private non-notifying [`crate::topology::Brep::clone_sharing_surface_caches`] query
+    ///   scratch copy (which itself clears `notify_identity` on its first write, even if the
+    ///   owning B-rep detached first).
+    ///
+    /// In both cases, no two independently notified live objects hold the same identity.
     pub(crate) fn duplicate_for_snapshot(&self) -> Self {
         Self(self.0.as_ref().map(|i| Issued {
             domain: Arc::clone(&i.domain),

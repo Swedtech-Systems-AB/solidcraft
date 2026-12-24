@@ -158,6 +158,15 @@ impl Drop for PoolHeld {
     }
 }
 
+/// Runs `f` on this thread as one of a caller's own workers, whose items are already beside each
+/// other: what it would share out over the kept pool it works out itself, as on a thread of that
+/// pool. No result depends on it.
+pub fn among_workers<R>(f: impl FnOnce() -> R) -> R {
+    let _marked = MarkedWorker(A_WORKER.with(|w| w.replace(true)));
+    let _nesting = NestingItem::enter(false);
+    f()
+}
+
 /// The calling thread marked as one of [`work_beside`]'s workers while it takes items, and
 /// put back as it was (`.0`) when dropped, also by a panic.
 struct MarkedWorker(bool);
@@ -205,6 +214,52 @@ pub(crate) fn work_beside<T: Send>(
     work: impl Fn(&Kernel, usize) -> T + Sync,
 ) -> Option<Vec<(T, Counted)>> {
     share(k, n, &work, false)
+}
+
+/// `work(kernel, i)` for each `i` in `0..n` in order, handing each `Ok` answer to `keep` up to
+/// the first `Err`, which is returned. When `beside` is true and [`declines`] is false, items
+/// are prepared in bounded rounds of `one_round().saturating_mul(4)` via [`work_beside`],
+/// adding each taken item's work counts (`k.work_counters.add_counted`) in item order up to and
+/// including the first error, so past an early failure at most the rest of its round is worked
+/// out; a round the workers decline runs serially on this thread.
+pub(crate) fn work_in_rounds<T: Send, E: Send>(
+    k: &Kernel,
+    n: usize,
+    beside: bool,
+    work: impl Fn(&Kernel, usize) -> Result<T, E> + Sync,
+    mut keep: impl FnMut(T),
+) -> Result<(), E> {
+    let parallel = beside && !declines(k);
+    // (a few items for each thread: enough to keep them busy, few past an early error)
+    let round = if parallel {
+        one_round().saturating_mul(4)
+    } else {
+        n
+    };
+    let mut start = 0;
+    while start < n {
+        let end = n.min(start.saturating_add(round.max(1)));
+        let done = if parallel {
+            work_beside(k, end - start, |wk, j| work(wk, start + j))
+        } else {
+            None
+        };
+        match done {
+            Some(done) => {
+                for (answer, counted) in done {
+                    k.work_counters.add_counted(&counted);
+                    keep(answer?);
+                }
+            }
+            None => {
+                for i in start..end {
+                    keep(work(k, i)?);
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(())
 }
 
 /// [`work_beside`] whose items may share items of their own over the kept pool once more
@@ -413,6 +468,13 @@ pub fn work_out_beside<T: Send>(
             .map(|(answer, counted)| Beside { answer, counted })
             .collect(),
     )
+}
+
+/// The threads a caller with threads of its own shares its work over: those this process may use
+/// (`solidcore_par::threads`, the machine's capped by `RAYON_NUM_THREADS`), at most `most`.
+#[must_use]
+pub fn threads_at_most(most: usize) -> usize {
+    solidcore_par::threads().min(most)
 }
 
 /// Whether [`work_out_beside`] works nothing out beside each other for `k`
@@ -652,5 +714,111 @@ mod tests {
             .iter()
             .all(|((declined, serial), _)| *declined && *serial));
         assert!(!declines(&k));
+    }
+
+    /// A caller's own worker works its items out itself, plain and nested, and the thread is
+    /// put back as it was, also by a panic.
+    #[test]
+    fn a_callers_own_worker_shares_nothing_out() {
+        let k = Kernel::default();
+        if declines(&k) {
+            return;
+        }
+        let alone = among_workers(|| {
+            declines(&k)
+                && declines_within(&k)
+                && work_beside(&k, 8, |_, i| i).is_none()
+                && work_beside_within(&k, 8, |_, i| i).is_none()
+        });
+        assert!(alone);
+        assert!(!declines(&k));
+        let panicked = std::panic::catch_unwind(|| among_workers(|| panic!("an item panics")));
+        assert!(panicked.is_err());
+        assert!(!declines(&k));
+    }
+
+    #[test]
+    fn work_in_rounds_bounds_speculative_work_and_counts_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let round = one_round().saturating_mul(4);
+        let total = round * 4;
+        let mut parallel_expected = solidcore_par::threads() >= 2;
+        // (past these the workers did not start: the serial answer is checked)
+        let mut attempts_left = 100_000;
+        let (k, kept, prepared) = loop {
+            let k = Kernel::default();
+            if parallel_expected {
+                assert!(!declines(&k));
+            }
+            let ran = AtomicUsize::new(0);
+            let mut kept = Vec::new();
+            let err = work_in_rounds(
+                &k,
+                total,
+                true,
+                |wk, idx| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    wk.work_counters.add_mass_iso_evaluation();
+                    if idx == 1 {
+                        return Err("first error");
+                    }
+                    if idx == 5 {
+                        return Err("later error");
+                    }
+                    Ok(idx)
+                },
+                |v| kept.push(v),
+            )
+            .unwrap_err();
+            assert_eq!(err, "first error");
+            let prepared = ran.load(Ordering::Relaxed);
+            // Wait while another test in the same process holds `POOL_BUSY` (as
+            // `beside_when_free` does), so we exercise the parallel round path when >= 2
+            // threads are available.
+            if parallel_expected && prepared <= 2 {
+                if attempts_left > 0 {
+                    attempts_left -= 1;
+                    std::thread::yield_now();
+                    continue;
+                }
+                eprintln!("no worker took a share: only the serial answer was checked");
+                parallel_expected = false;
+            }
+            break (k, kept, prepared);
+        };
+        assert_eq!(kept, [0]);
+        assert!(
+            prepared <= round,
+            "must stop after at most one round ({round}), prepared {prepared} of {total}"
+        );
+        if parallel_expected {
+            assert_eq!(
+                prepared, round,
+                "parallel round must prepare exactly round 0 ({round}) items before stopping"
+            );
+        }
+        // Only items 0 and 1 (up to and including the first error) are charged to `k`.
+        let k_serial = Kernel::default();
+        let mut kept_serial = Vec::new();
+        let err_serial = work_in_rounds(
+            &k_serial,
+            total,
+            false,
+            |wk, idx| {
+                wk.work_counters.add_mass_iso_evaluation();
+                if idx == 1 {
+                    return Err("first error");
+                }
+                Ok(idx)
+            },
+            |v| kept_serial.push(v),
+        )
+        .unwrap_err();
+        assert_eq!(err_serial, "first error");
+        assert_eq!(kept_serial, [0]);
+        assert_eq!(
+            format!("{:?}", k.work_counters),
+            format!("{:?}", k_serial.work_counters)
+        );
     }
 }

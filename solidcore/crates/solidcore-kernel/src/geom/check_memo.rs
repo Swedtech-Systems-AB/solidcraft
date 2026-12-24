@@ -19,7 +19,9 @@
 //! slots, so they use the key that includes them. Measuring a gap can move it to
 //! a sibling use of the same vertex and face without changing the geometry.
 //! A face lacking trims uses the full key for both checks: giving it a trim can
-//! clear a gap before the tolerance pass reads it.
+//! clear a gap before the tolerance pass reads it. Its geometry key is that full key under a
+//! tag of its own, so a check whose tolerance pass found the face clean while its walk did not
+//! keeps the face's tolerance key alone.
 //!
 //! A digest is taken under everything else the tests read: the check scope and the kernel's
 //! inputs. The check level is not in the digest but in the key kept for it ([`at_level`]): a
@@ -64,10 +66,14 @@ pub struct CheckMemo {
     current: Option<Stars>,
     last_clean: [usize; 3],
     update_skips: usize,
-    /// The orientations the 3D walk of a face loop found (upstream's `SmOrientType` codes), by
-    /// the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
-    walks: HashMap<ContentId, u8>,
 }
+
+/// Not upstream: the orientations the 3D walk of a face loop found (upstream's `SmOrientType`
+/// codes), by the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
+/// Kept in [`crate::kernel::Caches`]' typed memos, so kernels sharing their memos and beside
+/// workers read the same walks.
+#[derive(Default)]
+struct LoopWalks(HashMap<ContentId, u8>);
 
 impl std::fmt::Debug for CheckMemo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -131,9 +137,30 @@ impl CheckMemo {
     }
 }
 
+/// A set of entity numbers: a flag for each number met so far.
+#[derive(Default)]
+struct Marks(Vec<bool>);
+
+impl Marks {
+    fn set(&mut self, index: u32) {
+        let i = index as usize;
+        if self.0.len() <= i {
+            self.0.resize(i + 1, false);
+        }
+        if let Some(slot) = self.0.get_mut(i) {
+            *slot = true;
+        }
+    }
+
+    fn has(&self, index: u32) -> bool {
+        self.0.get(index as usize).copied().unwrap_or(false)
+    }
+}
+
 /// The digests of one body's faces, edges and vertices, and which of them were clean when
 /// its check began.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Stars {
     /// The level of the check the digests are for (0 to 2): the level their keys are read at.
     level: u8,
@@ -153,6 +180,20 @@ pub(crate) struct Stars {
     clean_vertices: Vec<bool>,
     clean_vertices_overflow: HashSet<VertexId>,
     clean_vertices_count: usize,
+    lacked_trims: HashSet<FaceId>,
+    /// The faces and edges the pointer pass may skip, by number.
+    clean_pointer_faces: Marks,
+    clean_pointer_edges: Marks,
+    dirty_faces: HashSet<FaceId>,
+    dirty_face_tolerances: HashSet<FaceId>,
+    dirty_edges: HashSet<EdgeId>,
+    dirty_vertices: HashSet<VertexId>,
+    dirty_pointer_faces: HashSet<FaceId>,
+    dirty_pointer_edges: HashSet<EdgeId>,
+    completed_pointer_faces: bool,
+    completed_pointer_edges: bool,
+    completed_tolerances: bool,
+    completed_walk: bool,
 }
 
 impl Stars {
@@ -199,9 +240,13 @@ impl Stars {
         let parts = Parts::of(b);
         let mut scratch_eus = Vec::new();
         for f in b.face_list().iter().copied() {
+            let has_trims = trims_present(f);
+            if !has_trims {
+                out.lacked_trims.insert(f);
+            }
             if let Some(mut d) = face_digest_with(b, f, salt, &parts, &mut scratch_eus) {
-                if !trims_present(f) {
-                    d.geometry = d.tolerances;
+                if !has_trims {
+                    d.geometry = lacking_trims_geometry(d.tolerances);
                 }
                 out.faces.push((f, d));
             }
@@ -222,6 +267,56 @@ impl Stars {
         }
         let mut ring = Ring::default();
         for v in b.vertex_list().iter().copied() {
+            if let Some(d) = vertex_digest_with(b, v, salt, &parts, &mut ring) {
+                out.vertices.push((v, d));
+            }
+        }
+        out
+    }
+
+    /// The digests of a subset of `b`'s entities under `salt`, for a local check at `level`
+    /// ([`crate::topology::brep::validation::check_brep_local`]). Only hashes entities in
+    /// `faces`, `edges`, and `vertices` (and their immediate neighbours via [`Parts::of_subset`]).
+    pub(crate) fn of_subset(
+        b: &Brep,
+        salt: ContentId,
+        level: u8,
+        faces: &[FaceId],
+        edges: &[EdgeId],
+        vertices: &[VertexId],
+        trims_present: impl Fn(FaceId) -> bool,
+    ) -> Self {
+        let mut out = Self {
+            level,
+            ..Self::default()
+        };
+        let salt = body_salt(b, salt);
+        let parts = Parts::of_subset(b, faces, edges, vertices);
+        let mut scratch_eus = Vec::new();
+        for &f in faces {
+            let has_trims = trims_present(f);
+            if !has_trims {
+                out.lacked_trims.insert(f);
+            }
+            if let Some(mut d) = face_digest_with(b, f, salt, &parts, &mut scratch_eus) {
+                if !has_trims {
+                    d.geometry = lacking_trims_geometry(d.tolerances);
+                }
+                out.faces.push((f, d));
+            }
+            if let Ok(face) = b.face(f) {
+                for &l in &face.loops {
+                    out.loops_overflow.insert(l, f);
+                }
+            }
+        }
+        for &e in edges {
+            if let Some(d) = edge_digest(b, e, salt, &parts) {
+                out.edges.push((e, d));
+            }
+        }
+        let mut ring = Ring::default();
+        for &v in vertices {
             if let Some(d) = vertex_digest_with(b, v, salt, &parts, &mut ring) {
                 out.vertices.push((v, d));
             }
@@ -286,6 +381,13 @@ impl Stars {
                 if inserted {
                     self.clean_faces_count += 1;
                 }
+                // (a pass that rewrote what the face's digest names left the skip to nobody)
+                if !clean.contains(&rewritten(d.geometry)) {
+                    self.clean_pointer_faces.set(f.index());
+                }
+            }
+            if clean.contains(&at_pointers(d.geometry, level)) {
+                self.clean_pointer_faces.set(f.index());
             }
         }
         for &(e, d) in &self.edges {
@@ -300,6 +402,9 @@ impl Stars {
                 if inserted {
                     self.clean_edges_count += 1;
                 }
+                self.clean_pointer_edges.set(e.index());
+            } else if clean.contains(&at_pointers(d, level)) {
+                self.clean_pointer_edges.set(e.index());
             }
         }
         for &(v, d) in &self.vertices {
@@ -328,6 +433,79 @@ impl Stars {
             .chain(self.vertices.iter().map(|&(_, d)| d))
             .flat_map(move |d| (0..=self.level).map(move |l| at_level(d, l)))
     }
+
+    /// The faces whose geometry the check that began on these digests and ended on `after`
+    /// rewrote: their digests as found ([`rewritten`]). Not a face that lacked its trims: its
+    /// pointer pass runs on a copy, and its digest differs for the trims the check gave it.
+    fn rewritten_by(&self, after: &Stars) -> Vec<ContentId> {
+        let left: HashMap<FaceId, ContentId> =
+            after.faces.iter().map(|&(f, d)| (f, d.geometry)).collect();
+        self.faces
+            .iter()
+            .filter(|(f, d)| !self.lacked_trims.contains(f) && left.get(f) != Some(&d.geometry))
+            .map(|(_, d)| rewritten(d.geometry))
+            .collect()
+    }
+
+    /// Per-entity clean keys from a check that found failures on other entities: only entities
+    /// whose tests ran to completion without any report or failure are kept.
+    fn partial_clean_into(&self, ref_state: &Stars, out: &mut Vec<ContentId>) {
+        let levels = 0..=self.level;
+        if ref_state.completed_walk && ref_state.completed_tolerances {
+            for &(f, d) in &self.faces {
+                let tol_clean = !ref_state.dirty_face_tolerances.contains(&f);
+                let geo_clean = !ref_state.dirty_faces.contains(&f)
+                    && !ref_state.dirty_pointer_faces.contains(&f)
+                    && (!ref_state.lacked_trims.contains(&f) || tol_clean);
+                if geo_clean {
+                    for l in levels.clone() {
+                        out.push(at_level(d.geometry, l));
+                    }
+                }
+                if tol_clean {
+                    for l in levels.clone() {
+                        out.push(at_level(d.tolerances, l));
+                    }
+                }
+            }
+            for &(e, d) in &self.edges {
+                if !ref_state.dirty_edges.contains(&e)
+                    && !ref_state.dirty_pointer_edges.contains(&e)
+                {
+                    for l in levels.clone() {
+                        out.push(at_level(d, l));
+                    }
+                }
+            }
+            for &(v, d) in &self.vertices {
+                if !ref_state.dirty_vertices.contains(&v) {
+                    for l in levels.clone() {
+                        out.push(at_level(d, l));
+                    }
+                }
+            }
+        }
+        if ref_state.completed_pointer_faces {
+            for &(f, d) in &self.faces {
+                if !ref_state.dirty_pointer_faces.contains(&f)
+                    && !ref_state.lacked_trims.contains(&f)
+                {
+                    for l in levels.clone() {
+                        out.push(at_pointers(d.geometry, l));
+                    }
+                }
+            }
+        }
+        if ref_state.completed_pointer_edges {
+            for &(e, d) in &self.edges {
+                if !ref_state.dirty_pointer_edges.contains(&e) {
+                    for l in levels.clone() {
+                        out.push(at_pointers(d, l));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What every digest of one check is taken under: the scope and the kernel's inputs
@@ -345,22 +523,36 @@ pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
 }
 
 /// The most loop orientations [`CheckMemo`] keeps from the 3D walk; past it the map starts
-/// again.
-const MOST_WALKS: usize = 4096;
+/// again. Sized above a single large imported body's loop count so the cache does not thrash
+/// mid-body.
+const MOST_WALKS: usize = 65_536;
 
 /// Not upstream: the orientation code the 3D walk of a face loop keyed `key` found before, if
 /// kept.
 pub(crate) fn loop_walk(k: &Kernel, key: ContentId) -> Option<u8> {
-    k.check_memo.borrow().walks.get(&key).copied()
+    let walks = k.caches.typed_memos.get::<LoopWalks>();
+    let guard = walks.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.0.get(&key).copied()
 }
 
 /// Not upstream: keeps the orientation code the 3D walk of a face loop keyed `key` found.
 pub(crate) fn keep_loop_walk(k: &Kernel, key: ContentId, found: u8) {
-    let mut memo = k.check_memo.borrow_mut();
-    if memo.walks.len() >= MOST_WALKS {
-        memo.walks.clear();
+    let walks = k.caches.typed_memos.get::<LoopWalks>();
+    let mut guard = walks.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.0.len() >= MOST_WALKS {
+        guard.0.clear();
     }
-    memo.walks.insert(key, found);
+    guard.0.insert(key, found);
+}
+
+/// The geometry key of a face lacking trims: its tolerance key `tolerances` (the full key, see
+/// the module documentation) under a tag of its own, so that keeping the tolerance key (the
+/// tolerance pass found the face clean) does not keep the geometry key (the walk may not have).
+fn lacking_trims_geometry(tolerances: ContentId) -> ContentId {
+    let mut d = Digest::new();
+    d.tag(0x1AC7);
+    d.hashed(&tolerances);
+    d.finish()
 }
 
 /// The clean-set key of neighbourhood digest `d` for a check at `level`.
@@ -369,6 +561,27 @@ fn at_level(d: ContentId, level: u8) -> ContentId {
     out.tag(0x1E7E);
     out.hashed(&d);
     out.hashed(&level);
+    out.finish()
+}
+
+/// The clean-set key of neighbourhood digest `d` for pointer-pass checks (`check_face` /
+/// `edge_geometry`) alone, distinct from [`at_level`] so a pointer-only pass never skips
+/// `AssertValid` tests.
+fn at_pointers(d: ContentId, level: u8) -> ContentId {
+    let mut out = Digest::new();
+    out.tag(0x701A);
+    out.hashed(&d);
+    out.hashed(&level);
+    out.finish()
+}
+
+/// The key kept beside a face's geometry digest `d` when the check that passed it left the face
+/// with another: its geometric tests pass again on `d`, but the pointer pass, which may have
+/// written the difference, is run again for the next check to read what it writes.
+fn rewritten(d: ContentId) -> ContentId {
+    let mut out = Digest::new();
+    out.tag(0x8E37);
+    out.hashed(&d);
     out.finish()
 }
 
@@ -404,25 +617,142 @@ pub(crate) fn begin(k: &Kernel, mut stars: Stars) {
     memo.current = Some(stars);
 }
 
+/// Starts a read-only local check scope (`check_brep_local`): reads `clean` to skip entities
+/// already proved clean by a prior full `check_brep`, without altering `last_clean` or
+/// inserting into `clean` on exit (since `check_brep_local` does not run `ValidatePointers`).
+/// Returns `true` if installed (`false` if a check scope is already active).
+pub(crate) fn begin_local_readonly(k: &Kernel, mut stars: Stars) -> bool {
+    let mut memo = k.check_memo.borrow_mut();
+    if memo.current.is_some() {
+        return false;
+    }
+    stars.mark(&lock(&memo.clean));
+    memo.current = Some(stars);
+    true
+}
+
+/// Ends a read-only local check scope begun by [`begin_local_readonly`].
+pub(crate) fn end_local_readonly(k: &Kernel) {
+    k.check_memo.borrow_mut().current = None;
+}
+
 /// Ends the check begun by [`begin`]. When the body was found valid with no report at all
 /// (`passed`), its digests as the check began on it and those of `after` (its digests as the
 /// check left it, `None` when the check wrote nothing to it, so they are the same) are kept as
 /// clean: each describes everything the skipped tests read, and the check passed
 /// both. The first is the one the next operation's body usually shares: the gaps its kept
 /// entities cached are the ones the operation cached, not the ones a check filled in.
-pub(crate) fn end(k: &Kernel, passed: bool, after: Option<&Stars>) {
+pub(crate) fn end(k: &Kernel, passed: bool, allow_partial: bool, after: Option<&Stars>) {
     let mut memo = k.check_memo.borrow_mut();
     let before = memo.current.take();
     if passed {
         let mut ids: Vec<ContentId> = after.into_iter().flat_map(Stars::all).collect();
         if let Some(before) = &before {
             ids.extend(before.all());
+            if let Some(after) = after {
+                ids.extend(before.rewritten_by(after));
+            }
         }
         let mut clean = lock(&memo.clean);
         if clean.len() + ids.len() > MOST_CLEAN {
             clean.clear();
         }
         clean.extend(ids);
+    } else if allow_partial {
+        if let Some(before) = &before {
+            let mut ids = Vec::new();
+            before.partial_clean_into(before, &mut ids);
+            if let Some(after) = after {
+                after.partial_clean_into(before, &mut ids);
+            }
+            if !ids.is_empty() {
+                let mut clean = lock(&memo.clean);
+                if clean.len() + ids.len() > MOST_CLEAN {
+                    clean.clear();
+                }
+                clean.extend(ids);
+            }
+        }
+    }
+}
+
+/// Whether face `f` passed `ValidatePointers::check_face` (or a full check) on a body before.
+pub(crate) fn pointers_face_clean(k: &Kernel, f: FaceId) -> bool {
+    k.check_memo
+        .borrow()
+        .current
+        .as_ref()
+        .is_some_and(|s| s.clean_pointer_faces.has(f.index()))
+}
+
+/// Whether edge `e` passed `ValidatePointers::edge_geometry` (or a full check) on a body before.
+pub(crate) fn pointers_edge_clean(k: &Kernel, e: EdgeId) -> bool {
+    k.check_memo
+        .borrow()
+        .current
+        .as_ref()
+        .is_some_and(|s| s.clean_pointer_edges.has(e.index()))
+}
+
+pub(crate) fn mark_pointer_face_dirty(k: &Kernel, f: FaceId) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.dirty_pointer_faces.insert(f);
+        s.dirty_faces.insert(f);
+    }
+}
+
+pub(crate) fn mark_pointer_edge_dirty(k: &Kernel, e: EdgeId) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.dirty_pointer_edges.insert(e);
+        s.dirty_edges.insert(e);
+    }
+}
+
+pub(crate) fn mark_pointer_faces_completed(k: &Kernel) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.completed_pointer_faces = true;
+    }
+}
+
+pub(crate) fn mark_pointer_edges_completed(k: &Kernel) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.completed_pointer_edges = true;
+    }
+}
+
+pub(crate) fn mark_face_geometry_dirty(k: &Kernel, f: FaceId) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.dirty_faces.insert(f);
+    }
+}
+
+pub(crate) fn mark_face_tolerances_dirty(k: &Kernel, f: FaceId) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.dirty_face_tolerances.insert(f);
+    }
+}
+
+pub(crate) fn mark_edge_dirty(k: &Kernel, e: EdgeId) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.dirty_edges.insert(e);
+    }
+}
+
+pub(crate) fn mark_vertex_dirty(k: &Kernel, v: VertexId) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.dirty_vertices.insert(v);
+    }
+}
+
+pub(crate) fn mark_tolerances_completed(k: &Kernel) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.completed_tolerances = true;
+    }
+}
+
+pub(crate) fn mark_walk_completed(k: &Kernel) {
+    if let Some(s) = k.check_memo.borrow_mut().current.as_mut() {
+        s.completed_walk = true;
     }
 }
 
@@ -805,6 +1135,16 @@ struct Parts {
     surfaces: Vec<Cached<ContentId>>,
     trims: Vec<Cached<ContentId>>,
     mates: Vec<Cached<Option<EdgeuseId>>>,
+    subset: Subset,
+}
+
+/// The parts [`Parts::of_subset`] took, by entity.
+#[derive(Default)]
+struct Subset {
+    edges: HashMap<EdgeId, Option<ContentId>>,
+    vertices: HashMap<VertexId, Option<VertexDigests>>,
+    surfaces: HashMap<FaceId, Option<ContentId>>,
+    trims: HashMap<EdgeuseId, Option<ContentId>>,
 }
 
 impl Parts {
@@ -958,6 +1298,7 @@ impl Parts {
             surfaces,
             trims,
             mates,
+            subset: Subset::default(),
         }
     }
 
@@ -973,12 +1314,49 @@ impl Parts {
         }
     }
 
+    /// The parts of the entities listed alone, each worked out once: a local check of a few
+    /// entities does not walk the whole body.
+    fn of_subset(
+        b: &Brep,
+        face_list: &[FaceId],
+        edge_list: &[EdgeId],
+        vertex_list: &[VertexId],
+    ) -> Self {
+        let edges = edge_list
+            .iter()
+            .map(|&e| (e, edge_geometry_id(b, e)))
+            .collect();
+        let vertices = vertex_list
+            .iter()
+            .map(|&v| (v, vertex_digests(b, v)))
+            .collect();
+        let surfaces = face_list.iter().map(|&f| (f, surface_id(b, f))).collect();
+        let trims = edge_list
+            .iter()
+            .filter_map(|&e| b.edge(e).ok())
+            .flat_map(|edge| edge.edgeuses.iter().copied())
+            .map(|eu| (eu, trim_id(b, eu)))
+            .collect();
+        Self {
+            subset: Subset {
+                edges,
+                vertices,
+                surfaces,
+                trims,
+            },
+            ..Self::default()
+        }
+    }
+
     /// Writes edge use `eu`'s trim digest; `None` when it has none.
     fn trim(&self, b: &Brep, eu: EdgeuseId, d: &mut Digest) -> Option<()> {
         let id = match self.trims.get(eu.index() as usize).copied() {
             Some(Cached::Some(id)) => id,
             Some(Cached::None) => return None,
-            Some(Cached::Unset) | None => trim_id(b, eu)?,
+            Some(Cached::Unset) | None => match self.subset.trims.get(&eu) {
+                Some(id) => (*id)?,
+                None => trim_id(b, eu)?,
+            },
         };
         d.hashed(&id);
         Some(())
@@ -989,7 +1367,10 @@ impl Parts {
         let id = match self.surfaces.get(f.index() as usize).copied() {
             Some(Cached::Some(id)) => id,
             Some(Cached::None) => return None,
-            Some(Cached::Unset) | None => surface_id(b, f)?,
+            Some(Cached::Unset) | None => match self.subset.surfaces.get(&f) {
+                Some(id) => (*id)?,
+                None => surface_id(b, f)?,
+            },
         };
         d.hashed(&id);
         Some(())
@@ -1000,7 +1381,10 @@ impl Parts {
         let id = match self.edges.get(e.index() as usize).copied() {
             Some(Cached::Some(id)) => id,
             Some(Cached::None) => return None,
-            Some(Cached::Unset) | None => edge_geometry_id(b, e)?,
+            Some(Cached::Unset) | None => match self.subset.edges.get(&e) {
+                Some(id) => (*id)?,
+                None => edge_geometry_id(b, e)?,
+            },
         };
         d.hashed(&id);
         Some(())
@@ -1017,7 +1401,10 @@ impl Parts {
         match self.vertices.get(v.index() as usize).copied() {
             Some(Cached::Some(part)) => Some(part),
             Some(Cached::None) => None,
-            Some(Cached::Unset) | None => vertex_digests(b, v),
+            Some(Cached::Unset) | None => match self.subset.vertices.get(&v) {
+                Some(part) => *part,
+                None => vertex_digests(b, v),
+            },
         }
     }
 }
@@ -1144,6 +1531,7 @@ pub(crate) fn update_salt(k: &Kernel, b: &Brep, level: u8) -> Option<ContentId> 
 /// exactly those (a cached gap read as it is) and compares them with the vertices' and the edge's
 /// tolerances. Taken when the update comes to the pair, after what came before it grew, so it
 /// names the tolerances the pair's tests see.
+#[allow(dead_code)]
 pub(crate) fn update_pair_digest(
     b: &Brep,
     f: FaceId,
@@ -1151,14 +1539,22 @@ pub(crate) fn update_pair_digest(
     mate: EdgeuseId,
     salt: ContentId,
 ) -> Option<ContentId> {
+    let s_id = surface_id(b, f)?;
+    update_pair_digest_with_surface(b, s_id, eu, mate, salt)
+}
+
+/// [`update_pair_digest`] using a precomputed [`surface_id`] for the face `f`.
+pub(crate) fn update_pair_digest_with_surface(
+    b: &Brep,
+    surface_digest: ContentId,
+    eu: EdgeuseId,
+    mate: EdgeuseId,
+    salt: ContentId,
+) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0x0BA1);
     d.hashed(&salt);
-    let face = b.face(f).ok()?;
-    face.surface.as_ref()?.content(&mut d)?;
-    d.f64(crate::topology::face::p2::tolerance(b, f).ok()?);
-    face.uv_domain.content(&mut d)?;
-    d.hashed(&face.rectangular_trim);
+    d.hashed(&surface_digest);
     let use_geometry = |x: EdgeuseId, d: &mut Digest| -> Option<()> {
         d.hashed(&eu1::orientation(b, x).ok()?);
         d.bool(eu1::is_loop_edgeuse(b, x).ok()?);
@@ -1213,6 +1609,14 @@ fn use_vertex(b: &Brep, vu: crate::topology::VertexuseId, d: &mut Digest) -> Opt
 }
 
 /// Whether a tolerance update found the edge use pair with digest `d` ([`update_pair_digest`]) with no
+/// gap over its tolerance before, without incrementing `update_skips`.
+pub(crate) fn is_update_clean(k: &Kernel, d: ContentId) -> bool {
+    let memo = k.check_memo.borrow();
+    let clean = lock(&memo.clean).contains(&d);
+    clean
+}
+
+/// Whether a tolerance update found the edge use pair with digest `d` ([`update_pair_digest`]) with no
 /// gap over its tolerance before: the update then grows nothing there and reports nothing.
 pub(crate) fn update_clean(k: &Kernel, d: ContentId) -> bool {
     let mut memo = k.check_memo.borrow_mut();
@@ -1237,13 +1641,12 @@ pub(crate) fn keep_update_clean(k: &Kernel, d: ContentId) {
 mod tests {
     use super::*;
     use crate::math::Vec3;
+    use crate::primitive::api_primitives::create_box;
 
     #[test]
     fn flat_parts_and_stars_match_uncached_digests_bit_for_bit() {
         let mut k = Kernel::default();
-        let box_b =
-            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
-                .unwrap();
+        let box_b = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
         let cyl_b = crate::primitive::api_primitives::create_cylinder(
             &mut k,
             Vec3::new(5.0, 5.0, -2.0),
@@ -1251,9 +1654,7 @@ mod tests {
             14.0,
         )
         .unwrap();
-        let box_b2 =
-            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
-                .unwrap();
+        let box_b2 = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
         let cyl_b2 = crate::primitive::api_primitives::create_cylinder(
             &mut k,
             Vec3::new(5.0, 5.0, -2.0),
@@ -1309,7 +1710,7 @@ mod tests {
         ];
         begin(&k, s1);
         assert_eq!(k.check_memo.borrow().last_clean(), [0, 0, 0]);
-        end(&k, true, None);
+        end(&k, true, false, None);
 
         let before = clean_faces_before_check(&k, &drilled, drilled.face_list(), 2, false);
         assert_eq!(before.len(), expected_counts[0]);
@@ -1330,7 +1731,66 @@ mod tests {
         for &v in drilled.vertex_list() {
             assert!(vertex_clean(&k, v));
         }
-        end(&k, true, None);
+        end(&k, true, false, None);
         let _ = &mut drilled;
+    }
+
+    /// A face that lacked its trims, which the tolerance pass found clean but the walk did not
+    /// (a loop test failed on it), keeps only its tolerance key from a check that failed
+    /// elsewhere (F19): the next check skips the face's tolerance tests and still runs its
+    /// geometric ones. A face clean in both is clean in both.
+    #[test]
+    fn a_lacking_face_the_walk_found_dirty_keeps_its_tolerance_key_alone() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Vec3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let salt = salt(&k, false).unwrap();
+        let (f, g) = (b.face_list()[0], b.face_list()[1]);
+        let has_trims = |x: FaceId| x != f && x != g;
+        let mut first = Stars::of(&b, salt, 2, has_trims);
+        assert!([f, g]
+            .iter()
+            .all(|x| first.faces.iter().any(|(y, _)| x == y)));
+        first.completed_walk = true;
+        first.completed_tolerances = true;
+        first.dirty_faces.insert(f);
+        let mut kept = Vec::new();
+        first.partial_clean_into(&first, &mut kept);
+        let clean: HashSet<ContentId> = kept.into_iter().collect();
+        let mut next = Stars::of(&b, salt, 2, has_trims);
+        next.mark(&clean);
+        assert!(next.is_face_tolerances_clean(f));
+        assert!(!next.is_face_clean(f));
+        assert!(next.is_face_tolerances_clean(g) && next.is_face_clean(g));
+    }
+
+    /// A check that passed, its pointer pass or walk having raised a vertex's tolerance: the
+    /// faces at the vertex passed as they were found, and running the pointer pass on them again
+    /// raises it again, so a later check of the body as it was found runs that pass on them. The
+    /// body as the check left it, and the faces nothing was written round, are skipped.
+    #[test]
+    fn a_face_a_passing_check_wrote_round_is_not_skipped_by_the_pointer_pass_as_found() {
+        let mut k = Kernel::default();
+        let found = create_box(&mut k, Vec3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let mut left = found.clone_standing_for_self().unwrap();
+        let v = left.vertex_list()[0];
+        left.vertex_mut(v).unwrap().tolerance *= 2.0;
+        let salt = salt(&k, false).unwrap();
+        let stars = |b: &Brep| Stars::of(b, salt, 2, |_| true);
+        begin(&k, stars(&found));
+        end(&k, true, false, Some(&stars(&left)));
+
+        let round = crate::topology::vertex::faces(&found, v).unwrap();
+        assert_eq!(round.len(), 3);
+        begin(&k, stars(&found));
+        for &f in found.face_list() {
+            assert!(face_clean(&k, f), "{f:?}: its geometric tests passed");
+            assert_eq!(pointers_face_clean(&k, f), !round.contains(&f), "{f:?}");
+        }
+        end(&k, false, false, None);
+        begin(&k, stars(&left));
+        for &f in left.face_list() {
+            assert!(face_clean(&k, f) && pointers_face_clean(&k, f), "{f:?}");
+        }
+        end(&k, false, false, None);
     }
 }

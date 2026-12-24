@@ -53,6 +53,7 @@ use crate::blend::fillet_section::station::{ders_basis_into, knot, span, Nurbs, 
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice;
 use crate::surface::surface::Surface;
 use crate::Result;
 
@@ -166,6 +167,24 @@ impl core::ops::DerefMut for Poly {
     }
 }
 
+/// [`with_ders_basis`] over intervals, by the recurrence that forms each reciprocal once
+/// ([`ders_basis_ivl_into_slice`]): the same bits.
+pub(super) fn with_ders_basis_ivl<R>(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: Ivl,
+    d: usize,
+    visit: impl FnOnce(&[Ivl], usize) -> R,
+) -> R {
+    with_basis_table(
+        p,
+        d,
+        |table| ders_basis_ivl_into_slice(u, k, p, x, d, table),
+        visit,
+    )
+}
+
 /// Evaluates `ders_basis_into` into a stack buffer for `p <= MAX_STACK_DEG && d <= MAX_STACK_DEG`
 /// (zero heap allocations) and passes `(flat_slice, stride = p + 1)` to `visit`.
 pub(super) fn with_ders_basis<T: crate::blend::fillet_section::series::GnScalar, R>(
@@ -176,20 +195,32 @@ pub(super) fn with_ders_basis<T: crate::blend::fillet_section::series::GnScalar,
     d: usize,
     visit: impl FnOnce(&[T], usize) -> R,
 ) -> R {
+    with_basis_table(p, d, |table| ders_basis_into(u, k, p, x, d, table), visit)
+}
+
+/// A zeroed table for the derivatives `0..=d` of a degree-`p` basis, on the stack for
+/// `p <= MAX_STACK_DEG && d <= MAX_STACK_DEG`, written by `fill` and read by `visit` with its
+/// stride `p + 1`.
+fn with_basis_table<T: crate::blend::fillet_section::series::GnScalar, R>(
+    p: usize,
+    d: usize,
+    fill: impl FnOnce(&mut [T]),
+    visit: impl FnOnce(&[T], usize) -> R,
+) -> R {
     let stride = p + 1;
     if p <= 3 && d <= 3 {
         let mut buf = [T::of(0.0); 16];
-        ders_basis_into(u, k, p, x, d, &mut buf);
+        fill(&mut buf);
         return visit(&buf, stride);
     }
     if p <= MAX_STACK_DEG && d <= MAX_STACK_DEG {
         const DIM: usize = MAX_STACK_DEG + 1;
         let mut buf = [T::of(0.0); DIM * DIM];
-        ders_basis_into(u, k, p, x, d, &mut buf);
+        fill(&mut buf);
         return visit(&buf, stride);
     }
     let mut buf = vec![T::of(0.0); (d + 1) * stride];
-    ders_basis_into(u, k, p, x, d, &mut buf);
+    fill(&mut buf);
     visit(&buf, stride)
 }
 
@@ -429,8 +460,34 @@ fn linear_preimage(
     (lo <= hi).then_some([lo, hi])
 }
 
+/// Precomputed outward-rounded enclosures of `1 / j!` for `0 <= j < 17`, bit-identical to
+/// evaluating `Ivl::from(1.0) / f` with `f = 1 * 2 * ... * j` in `Ivl` arithmetic.
+const INVERSE_FACTORIALS: [Ivl; 17] = {
+    let mut table = [Ivl::new(1.0, 1.0); 17];
+    let mut f = Ivl::new(1.0, 1.0);
+    let mut j = 0_usize;
+    let mut jf = 0.0_f64;
+    while j < 17 {
+        if j >= 2 {
+            f = Ivl::checked(f.lo * jf, f.hi * jf);
+        }
+        // Matches `Ivl::from(1.0) / f` = `Ivl::from(1.0) * Ivl::checked(1.0 / f.hi, 1.0 / f.lo)`.
+        let recip = Ivl::checked(1.0 / f.hi, 1.0 / f.lo);
+        #[allow(clippy::indexing_slicing)] // compile-time const loop with `j < 17`
+        {
+            table[j] = Ivl::checked(recip.lo, recip.hi);
+        }
+        j += 1;
+        jf += 1.0;
+    }
+    table
+};
+
 /// `1 / j!` enclosed.
 pub(super) fn inverse_factorial(j: usize) -> Ivl {
+    if let Some(&val) = INVERSE_FACTORIALS.get(j) {
+        return val;
+    }
     let mut f = Ivl::from(1.0);
     for i in 2..=j {
         f = f * Ivl::from(i as f64);
@@ -442,7 +499,7 @@ pub(super) fn inverse_factorial(j: usize) -> Ivl {
 /// knot span `k` of `cn` (exact: the span's polynomial has degree `cn.p`).
 pub(super) fn curve_taylor(cn: &NurbsCurve, k: usize, m: f64) -> [Poly; 4] {
     let p = cn.p;
-    with_ders_basis(&cn.u, k, p, Ivl::from(m), p, |ders, stride| {
+    with_ders_basis_ivl(&cn.u, k, p, Ivl::from(m), p, |ders, stride| {
         curve_taylor_with_ders(cn, k, ders, stride)
     })
 }
@@ -587,8 +644,8 @@ fn cell_quotient(
     w: &[Poly; 4],
 ) -> CellQuotient {
     let (p, q) = (net.p, net.q);
-    with_ders_basis(&net.u, ku, p, Ivl::from(u0), p, |nu, nu_stride| {
-        with_ders_basis(&net.v, kv, q, Ivl::from(v0), q, |nv, nv_stride| {
+    with_ders_basis_ivl(&net.u, ku, p, Ivl::from(u0), p, |nu, nu_stride| {
+        with_ders_basis_ivl(&net.v, kv, q, Ivl::from(v0), q, |nv, nv_stride| {
             let [wu, wv, _, ww] = w;
             let uu = sub(wu, &mul(&[Ivl::from(u0)], ww));
             let vv = sub(wv, &mul(&[Ivl::from(v0)], ww));
@@ -1594,6 +1651,28 @@ mod tests {
             assert!(
                 matches!(&stopped, Err(e) if e.is_cancelled()),
                 "{range:?} {stopped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_factorial_const_table_is_bit_identical_to_ivl_loop() {
+        let mut f = Ivl::from(1.0);
+        for j in 0..17 {
+            if j >= 2 {
+                f = f * Ivl::from(j as f64);
+            }
+            let expected = Ivl::from(1.0) / f;
+            let got = inverse_factorial(j);
+            assert_eq!(
+                got.lo.to_bits(),
+                expected.lo.to_bits(),
+                "lo mismatch at j={j}"
+            );
+            assert_eq!(
+                got.hi.to_bits(),
+                expected.hi.to_bits(),
+                "hi mismatch at j={j}"
             );
         }
     }

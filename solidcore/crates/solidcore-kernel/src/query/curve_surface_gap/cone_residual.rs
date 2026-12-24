@@ -69,7 +69,7 @@
 
 use super::polynomial_pieces::{
     add_scaled, curve_taylor_with_ders, inverse_factorial, magnitude, mul, range, square_poly,
-    stored_nurbs, with_ders_basis, zero, Poly,
+    stored_nurbs, with_ders_basis_ivl, zero, Poly,
 };
 use super::{AffineCurveEndpoints, OP};
 use crate::blend::fillet_section::certificate::NurbsCurve;
@@ -728,7 +728,7 @@ struct PieceScratch {
 /// Writes the `j`-th basis of the span `k` (degree `p`) as a polynomial about `m` into `out`.
 fn basis_polys_into(knots: &[f64], k: usize, p: usize, m: f64, out: &mut Vec<Poly>) {
     out.clear();
-    with_ders_basis(knots, k, p, Ivl::from(m), p, |ders, stride| {
+    with_ders_basis_ivl(knots, k, p, Ivl::from(m), p, |ders, stride| {
         for i in 0..=p {
             let mut poly = Poly::zeros(p + 1);
             for d in 0..=p {
@@ -1096,7 +1096,7 @@ impl Setup<'_> {
         let Some(kp) = span_holding(cp, m, [s0, s1]) else {
             return Piece::Loose;
         };
-        with_ders_basis(
+        with_ders_basis_ivl(
             &cp.u,
             kp,
             cp.p,
@@ -1161,7 +1161,7 @@ impl Setup<'_> {
                 let rows_ok = if same_basis {
                     eval_rows(polar_ders, p_stride, &mut scratch.rows)
                 } else {
-                    with_ders_basis(
+                    with_ders_basis_ivl(
                         &first.u,
                         ks,
                         first.p,
