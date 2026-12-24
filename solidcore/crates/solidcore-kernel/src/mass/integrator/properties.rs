@@ -5330,6 +5330,7 @@ mod tests {
                 accuracy: 1e-10,
                 scale: &[],
                 polynomial: false,
+                v_knots: &[],
                 straight_v: Some((lo, hi)),
             };
             let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
@@ -6691,7 +6692,7 @@ mod tests {
                 };
                 assert!(kept(&k) > 0, "nothing was kept");
                 // The run with the memo filled, and the same run with only it emptied.
-                let mut under = |token: CancelToken, empty: bool| {
+                let under = |token: CancelToken, empty: bool| {
                     let mut run = Kernel::default();
                     run.share_memos(&k.shared_memos());
                     let memo = run.caches.typed_memos.get::<FaceMassMemo>();
