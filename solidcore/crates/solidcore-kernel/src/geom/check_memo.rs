@@ -1646,9 +1646,7 @@ mod tests {
     #[test]
     fn flat_parts_and_stars_match_uncached_digests_bit_for_bit() {
         let mut k = Kernel::default();
-        let box_b =
-            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
-                .unwrap();
+        let box_b = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
         let cyl_b = crate::primitive::api_primitives::create_cylinder(
             &mut k,
             Vec3::new(5.0, 5.0, -2.0),
@@ -1656,9 +1654,7 @@ mod tests {
             14.0,
         )
         .unwrap();
-        let box_b2 =
-            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
-                .unwrap();
+        let box_b2 = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
         let cyl_b2 = crate::primitive::api_primitives::create_cylinder(
             &mut k,
             Vec3::new(5.0, 5.0, -2.0),
@@ -1714,7 +1710,7 @@ mod tests {
         ];
         begin(&k, s1);
         assert_eq!(k.check_memo.borrow().last_clean(), [0, 0, 0]);
-        end(&k, true, None);
+        end(&k, true, false, None);
 
         let before = clean_faces_before_check(&k, &drilled, drilled.face_list(), 2, false);
         assert_eq!(before.len(), expected_counts[0]);
@@ -1735,7 +1731,7 @@ mod tests {
         for &v in drilled.vertex_list() {
             assert!(vertex_clean(&k, v));
         }
-        end(&k, true, None);
+        end(&k, true, false, None);
         let _ = &mut drilled;
     }
 

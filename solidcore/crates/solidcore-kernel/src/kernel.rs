@@ -3022,7 +3022,8 @@ impl Kernel {
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
-                // (a boolean's workers classify as the boolean does)
+                // (a boolean's workers classify as the boolean does, on operands shifted as its)
+                origin_shift_scale: Cell::new(k.caches.origin_shift_scale.get()),
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
