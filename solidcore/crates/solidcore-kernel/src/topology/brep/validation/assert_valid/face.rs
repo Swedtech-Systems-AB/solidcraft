@@ -97,6 +97,18 @@ pub(super) struct FaceShapeReadonly {
     spline_checked_clean: bool,
 }
 
+/// Test 27: the face's surface does not degenerate to a point over its domain.
+fn shape_test27(k: &Kernel, b: &Brep, f: FaceId, domain: &Extent2d, face_tol: f64) -> Result<bool> {
+    let surface = super::super::required(b.face(f)?.surface.as_ref())?;
+    Ok(!surface.is_degenerate_point(k, face_tol / 4.0, Some(domain))?)
+}
+
+/// Test 28: the face's surface does not degenerate to a curve over its domain.
+fn shape_test28(k: &Kernel, b: &Brep, f: FaceId, domain: &Extent2d, face_tol: f64) -> Result<bool> {
+    let surface = super::super::required(b.face(f)?.surface.as_ref())?;
+    Ok(!surface.is_degenerate_curve(k, EFF_ZERO_DEG, Some(domain), face_tol / 4.0)?)
+}
+
 /// Evaluates the pure `&Brep` geometric tests of [`face_shape`] (tests 27, 28, 32, 33, 34).
 fn face_shape_readonly(
     k: &Kernel,
@@ -107,14 +119,8 @@ fn face_shape_readonly(
     need: bool,
     need2: bool,
 ) -> Result<FaceShapeReadonly> {
-    let ok27 = !need || {
-        let surface = super::super::required(b.face(f)?.surface.as_ref())?;
-        !surface.is_degenerate_point(k, face_tol / 4.0, Some(domain))?
-    };
-    let ok28 = !need || {
-        let surface = super::super::required(b.face(f)?.surface.as_ref())?;
-        !surface.is_degenerate_curve(k, EFF_ZERO_DEG, Some(domain), face_tol / 4.0)?
-    };
+    let ok27 = !need || shape_test27(k, b, f, domain, face_tol)?;
+    let ok28 = !need || shape_test28(k, b, f, domain, face_tol)?;
     let ok32 = !need2 || seams::assert_test_face32(k, b, f)?;
     let ok33 = !need2 || seams::assert_test_face33(k, b, f)?;
     let ok34 = !need2 || assert_test_face34(k, b, f)?;
@@ -261,6 +267,9 @@ pub(super) fn face(
 ) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
+    // (a precomputed failure is the walk's to meet: it tests the face itself, so the failure
+    // comes where a walk on one thread meets it, after tests 27 and 28 have reported)
+    let pre = pre.filter(Result::is_ok);
 
     // call the base class AssertValid
     if cx.bases() {
@@ -529,27 +538,49 @@ fn face_shape(
     let face_tol = fp2::tolerance(b, f)?;
     let domain = *domain;
 
+    // Precomputed answers where the face has them; otherwise each test runs just before its
+    // report, so a failing test comes after the reports of the tests before it.
     let ro = match pre {
-        Some(res) => res?,
-        None => face_shape_readonly(k, b, f, &domain, face_tol, need, need2)?,
+        Some(res) => Some(res?),
+        None => None,
     };
 
     // 27: Zero Area Face degenerates to a point location
+    let ok = match &ro {
+        Some(ro) => ro.ok27,
+        None => !need || shape_test27(k, b, f, &domain, face_tol)?,
+    };
     rtn &= cx
         .rep
-        .this_value(b, C, this, 27, ro.ok27, face_tol / 4.0, || UNDEF_DOUBLE)?;
+        .this_value(b, C, this, 27, ok, face_tol / 4.0, || UNDEF_DOUBLE)?;
 
     // 28: Zero Area Face degenerates to a curve shape
+    let ok = match &ro {
+        Some(ro) => ro.ok28,
+        None => !need || shape_test28(k, b, f, &domain, face_tol)?,
+    };
     rtn &= cx
         .rep
-        .this_value(b, C, this, 28, ro.ok28, face_tol / 4.0, || UNDEF_DOUBLE)?;
+        .this_value(b, C, this, 28, ok, face_tol / 4.0, || UNDEF_DOUBLE)?;
 
     // 32: Face has Coincident Vertices
-    rtn &= cx.rep.this_bool(b, C, this, 32, ro.ok32)?;
+    let ok = match &ro {
+        Some(ro) => ro.ok32,
+        None => !need2 || seams::assert_test_face32(k, b, f)?,
+    };
+    rtn &= cx.rep.this_bool(b, C, this, 32, ok)?;
     // 33: Face has Coincident Edges
-    rtn &= cx.rep.this_bool(b, C, this, 33, ro.ok33)?;
+    let ok = match &ro {
+        Some(ro) => ro.ok33,
+        None => !need2 || seams::assert_test_face33(k, b, f)?,
+    };
+    rtn &= cx.rep.this_bool(b, C, this, 33, ok)?;
     // 34: Face has Coincident Edges
-    rtn &= cx.rep.this_bool(b, C, this, 34, ro.ok34)?;
+    let ok = match &ro {
+        Some(ro) => ro.ok34,
+        None => !need2 || assert_test_face34(k, b, f)?,
+    };
+    rtn &= cx.rep.this_bool(b, C, this, 34, ok)?;
     // 37: Face InnerLoops must nest inside the OuterLoop and outside each other
     let ok = !need || seams::assert_test_face37(k, b, f)?;
     rtn &= cx.rep.this_bool(b, C, this, 37, ok)?;
@@ -911,6 +942,106 @@ fn assert_test_face39(b: &Brep, f: FaceId) -> Result<bool> {
 
     // arrive here when no Vertex is shared by two Face Loops
     Ok(true)
+}
+
+#[cfg(test)]
+mod precomputed_tests {
+    use super::*;
+    use crate::math::Point3;
+    use crate::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    /// [`face`] of face `f` on a copy of `b` at level 2 with `pre` precomputed: its result and
+    /// its reports, as text.
+    fn face_checked(
+        k: &mut Kernel,
+        b: &Brep,
+        f: FaceId,
+        pre: Option<Result<FaceShapeReadonly>>,
+    ) -> (String, Vec<String>) {
+        let mut b = b.clone_standing_for_self().unwrap();
+        let keys = |x: EntityRef| {
+            crate::topology::owner_identity_of(crate::topology::NamingScheme::Notify, None, x)
+        };
+        let index = base::Index::new(&b);
+        let given = BTreeSet::new();
+        let mut reports = AssertArray::new();
+        let got = {
+            let mut cx = Cx {
+                rep: super::super::Rep {
+                    array: Some(&mut reports),
+                    level: 2,
+                    stitched: false,
+                },
+                keys: &keys,
+                given: &given,
+                index,
+                edge_sets: super::super::edge::EdgeSets::default(),
+                net_gaps: super::super::NetGapCache::default(),
+                face_surfaces: super::super::FaceSurfaceCache::default(),
+            };
+            format!("{:?}", face(k, &mut b, &mut cx, f, pre))
+        };
+        let lines = reports.reports().iter().map(|r| format!("{r:?}")).collect();
+        (got, lines)
+    }
+
+    /// With nothing precomputed each shape test runs just before its report, as a walk on one
+    /// thread always ran them: a face whose test 27 fails (a domain of one point) and whose test
+    /// 32 errors (a vertex use without its vertex) has test 27 reported when the error comes.
+    #[test]
+    fn a_shape_test_error_comes_after_the_reports_of_the_tests_before_it() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let f = b.face_list()[0];
+        let lu = crate::topology::face::p4::upward_loopuses(&b, f, false, None).unwrap()[0];
+        let vu = crate::topology::loopuse::vertexuses(&b, lu, None).unwrap()[0].unwrap();
+        b.vertexuse_mut(vu).unwrap().vertex = None;
+        let keys = |x: EntityRef| {
+            crate::topology::owner_identity_of(crate::topology::NamingScheme::Notify, None, x)
+        };
+        let index = base::Index::new(&b);
+        let given = BTreeSet::new();
+        let mut reports = AssertArray::new();
+        let point = Extent2d::from_bounds(0.0, 0.0, 0.0, 0.0);
+        let got = {
+            let mut cx = Cx {
+                rep: super::super::Rep {
+                    array: Some(&mut reports),
+                    level: 2,
+                    stitched: false,
+                },
+                keys: &keys,
+                given: &given,
+                index,
+                edge_sets: super::super::edge::EdgeSets::default(),
+                net_gaps: super::super::NetGapCache::default(),
+                face_surfaces: super::super::FaceSurfaceCache::default(),
+            };
+            face_shape(&mut k, &mut b, &mut cx, f, &point, true, None)
+        };
+        assert!(got.is_err(), "test 32 errors: {got:?}");
+        let tests: Vec<u64> = reports.reports().iter().map(|r| r.test_index).collect();
+        assert!(
+            tests.contains(&27),
+            "test 27 reported before the error: {tests:?}"
+        );
+        assert!(!tests.iter().any(|&t| t >= 32), "{tests:?}");
+    }
+
+    /// A face whose precomputed shape tests failed is tested by the walk itself (F32): the same
+    /// result and reports as with nothing precomputed, tests 27 and 28 reported before any
+    /// failure of tests 32 to 34, as a walk on one thread reports them.
+    #[test]
+    fn a_precomputed_face_failure_is_left_to_the_walk() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        for &f in b.face_list() {
+            let want = face_checked(&mut k, &b, f, None);
+            let failed = Err(crate::SolidError::invalid_input("test", "test 33 failed"));
+            assert_eq!(face_checked(&mut k, &b, f, Some(failed)), want, "{f:?}");
+        }
+    }
 }
 
 #[cfg(test)]
