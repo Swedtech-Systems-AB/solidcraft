@@ -186,7 +186,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, form_seam: None } => {
+        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, faced, form_seam: None } => {
             let tol = val(vals, tolerance, Kind::Length)?;
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             let idx: Vec<usize> = resolved_bodies
@@ -214,7 +214,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
                 let surfaces: Vec<bool> = idx.iter().map(|&i| st.bodies.get(i).is_some_and(ModelBody::is_surface)).collect();
                 stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| {
-                    if *stays_surface { kernel::stitch_as_surface(bodies, tol, true) } else { kernel::stitch_at_requested_tolerance(bodies, tol) }
+                    kernel::stitch_sheets(bodies, tol, kernel::SheetStitch { requested: true, stays_surface: *stays_surface, first_side: *faced })
                 })?
             };
             let mut consumed = vec![false; st.bodies.len()];

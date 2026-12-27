@@ -20,9 +20,11 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::stitch::SheetSide;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel_api::op_values::SheetStitch;
 use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
 use crate::body::Body;
@@ -2051,10 +2053,15 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Plain, false, None)
 }
 
-/// Sew for the explicit Sew command, using its requested gap limit in both sewing passes. A gap
-/// wider than a body may have is refused ([`within_widest_gap`]).
-pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
-    stitch_using(bodies, tol, Sew::Requested, false, None)
+/// [`stitch`] as a Stitch feature asks for it (`how`): the tolerance as the gap limit, the side an
+/// open sheet faces, and a result that stays a surface. One that does holds nothing where its
+/// shells close, as [`as_surface`] makes a solid, so [`Body::is_surface`] says a surface and its
+/// volume is 0; a later stitch of it makes the solid. Its faces, edges and history are the
+/// stitch's. With `requested`, a gap wider than a body may have is refused
+/// ([`within_widest_gap`]).
+pub fn stitch_sheets(bodies: &[&Body], tol: f64, how: SheetStitch) -> Result<Body> {
+    let side = if how.first_side { SheetSide::FirstFace } else { SheetSide::MostFaces };
+    stitch_using(bodies, tol, Sew::Facing { requested: how.requested, side }, how.stays_surface, None)
 }
 
 /// [`stitch`] of the faces a file's import read one by one: in a part with very long edges, the long
@@ -2069,8 +2076,8 @@ pub(crate) fn stitch_imported(bodies: &[&Body], tol: f64) -> Result<Body> {
 enum Sew {
     /// At the tolerance given, widened by the items' own.
     Plain,
-    /// Explicit Sew: at the gap limit given.
-    Requested,
+    /// [`stitch_sheets`]: with `requested`, at the gap limit given; an open sheet facing `side`.
+    Facing { requested: bool, side: SheetSide },
     /// [`Sew::Plain`] for the faces a file's import read.
     Imported,
 }
@@ -2096,14 +2103,6 @@ pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
         })
     };
     Ok(h.and_then(|h| h.faces.iter().map(body_of).collect()))
-}
-
-/// [`stitch`] (with `requested`, [`stitch_at_requested_tolerance`]) for a result that stays a
-/// surface: where its shells close it holds nothing, as [`as_surface`] makes a solid, so
-/// [`Body::is_surface`] says a surface and its volume is 0. A later stitch of it makes the solid.
-/// Its faces, edges and history are the stitch's.
-pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
-    stitch_using(bodies, tol, if requested { Sew::Requested } else { Sew::Plain }, true, None)
 }
 
 /// A stitch's result `body` with nothing inside ([`emptied`]), in the same order. The stitch's
@@ -2162,7 +2161,7 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
         let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, sew, rank.as_deref())?;
         (kept(body)?, h)
     };
-    if sew == Sew::Requested {
+    if matches!(sew, Sew::Facing { requested: true, .. }) {
         within_widest_gap(body.record())?;
     }
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
@@ -5701,7 +5700,7 @@ mod imp {
         let (brep, order) = crate::native::smlib_record_ordered_unchecked(r, unchecked)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
         let (sewn, _closed) = match sew {
-            Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
+            Sew::Facing { requested, side } => tagged.stitch_facing(tol, requested, side),
             Sew::Imported => tagged.stitch_imported(tol),
             Sew::Plain if cover => tagged.stitch(tol),
             Sew::Plain => tagged.stitch_uncovered(tol),
@@ -9267,6 +9266,16 @@ mod tests {
         thicken_a_sphere_patch_across_its_seam(50.0);
     }
 
+    /// A stitch whose closed result stays a surface.
+    fn kept(requested: bool) -> SheetStitch {
+        SheetStitch { requested, stays_surface: true, first_side: false }
+    }
+
+    /// A stitch at the gap limit `tol`, a solid where it closes.
+    fn sewn_at(bodies: &[&Body], tol: f64) -> Result<Body> {
+        stitch_sheets(bodies, tol, SheetStitch { requested: true, stays_surface: false, first_side: false })
+    }
+
     /// A box's six faces (20 mm) stitched to stay a surface: one closed shell round an empty
     /// region, 6 · 400 = 2400 in area, volume 0, its history the stitch's. The surface z = 8 trims
     /// it: the bottom and four walls 8 high, 400 + 4 · 20 · 8 = 1040, and it trims that surface to
@@ -9280,7 +9289,7 @@ mod tests {
         let sides: Vec<Body> = sides.iter().map(|&(x, y, z)| copy_faces(&cube, &[Vec3::new(x, y, z)]).unwrap()).collect();
         let refs: Vec<&Body> = sides.iter().collect();
         for requested in [false, true] {
-            let shell = stitch_as_surface(&refs, 0.0, requested).unwrap();
+            let shell = stitch_sheets(&refs, 0.0, kept(requested)).unwrap();
             assert!(shell.is_surface() && shell.material_region_count() == 0);
             assert_eq!((shell.face_count(), shell.shell_count(), shell.open_edge_count().unwrap()), (6, 1, 0));
             assert!(shell.validity().is_empty(), "{:?}", shell.validity());
@@ -9310,7 +9319,7 @@ mod tests {
             assert!(!solid.is_surface() && rel(measure(&solid).unwrap().volume, 8000.0) < 1e-9);
         }
         // An open result is the stitch's own.
-        let open = stitch_as_surface(&refs[1..], 0.0, true).unwrap();
+        let open = stitch_sheets(&refs[1..], 0.0, kept(true)).unwrap();
         assert!(open.is_surface() && open.open_edge_count().unwrap() == 4);
     }
 
@@ -9325,7 +9334,7 @@ mod tests {
         let square = Loop2::polygon(&[Vec2::new(40.0, 0.0), Vec2::new(50.0, 0.0), Vec2::new(50.0, 10.0), Vec2::new(40.0, 10.0)]);
         parts.push(patch_region(&Plane::XY, &Region2 { outer: square, holes: vec![] }).unwrap());
         let refs: Vec<&Body> = parts.iter().collect();
-        let both = stitch_as_surface(&refs, 0.0, true).unwrap();
+        let both = stitch_sheets(&refs, 0.0, kept(true)).unwrap();
         assert!(both.is_surface() && both.material_region_count() == 0);
         assert_eq!((both.face_count(), both.shell_count(), both.open_edge_count().unwrap()), (7, 2, 4));
 
@@ -9357,7 +9366,7 @@ mod tests {
             .collect();
         let refs: Vec<&Body> = parts.iter().collect();
         for requested in [false, true] {
-            let shell = stitch_as_surface(&refs, 0.0, requested).unwrap();
+            let shell = stitch_sheets(&refs, 0.0, kept(requested)).unwrap();
             assert!(shell.is_surface() && shell.material_region_count() == 0);
             assert_eq!((shell.face_count(), shell.shell_count(), shell.open_edge_count().unwrap()), (3, 1, 0));
             assert!(shell.validity().is_empty(), "{:?}", shell.validity());
@@ -9392,7 +9401,7 @@ mod tests {
             };
             for stays_surface in [false, true] {
                 let sewn = |wall: &Body| {
-                    if stays_surface { stitch_as_surface(&[&level, wall], 10.0, true) } else { stitch_at_requested_tolerance(&[&level, wall], 10.0) }
+                    if stays_surface { stitch_sheets(&[&level, wall], 10.0, kept(true)) } else { sewn_at(&[&level, wall], 10.0) }
                 };
                 for gap in [0.0, 0.1, 0.4, 0.49] {
                     let body = sewn(&upright(gap)).unwrap();
@@ -9413,8 +9422,8 @@ mod tests {
         };
         let slab = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
         let level = copy_faces(&slab, &[Vec3::new(50.0, 50.0, 0.0)]).unwrap();
-        assert_too_wide_a_gap(stitch_at_requested_tolerance(&[&level, &upright(0.2, 2.0)], 10.0));
-        assert_eq!(stitch_at_requested_tolerance(&[&level, &upright(0.2, 0.4)], 10.0).unwrap().open_edge_count().unwrap(), 6);
+        assert_too_wide_a_gap(sewn_at(&[&level, &upright(0.2, 2.0)], 10.0));
+        assert_eq!(sewn_at(&[&level, &upright(0.2, 0.4)], 10.0).unwrap().open_edge_count().unwrap(), 6);
     }
 
     /// #41913: a round and a square tube with a lid below them. The seam closes on itself, so its
@@ -9432,7 +9441,7 @@ mod tests {
             let sewn = |gap: f64| {
                 let below = if open == 1 { round(-gap - 5.0, -gap) } else { square(-gap - 5.0, -gap) };
                 let lid = copy_faces(&below, &[Vec3::new(0.0, 0.0, -gap)]).unwrap();
-                stitch_at_requested_tolerance(&[tube, &lid], 1.0)
+                sewn_at(&[tube, &lid], 1.0)
             };
             assert_eq!(sewn(0.24).unwrap().open_edge_count().unwrap(), open);
             assert_too_wide_a_gap(sewn(0.3));
@@ -9460,7 +9469,7 @@ mod tests {
             extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: end }]], 0.0, height).unwrap()
         };
         let volume = |a: &Body, b: &Body, t: f64| {
-            let made = thicken(&stitch_at_requested_tolerance(&[a, b], 0.0).unwrap(), t, false).unwrap();
+            let made = thicken(&sewn_at(&[a, b], 0.0).unwrap(), t, false).unwrap();
             assert!(!made.is_surface() && made.validity().is_empty(), "{:?}", made.validity());
             measure(&made).unwrap().volume
         };
