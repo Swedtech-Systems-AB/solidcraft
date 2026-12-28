@@ -572,7 +572,8 @@ fn ray_straight_at(
 /// the plane, of any direction, that is nearest the side of the box it looks to. `None` for any
 /// other body (`regions` are those of `b`), without a plane face, and where the ray does not meet
 /// the inside of that very face before all else. The ray is fired at a copy, as those of
-/// [`region_by_clear_rays`] are, and the box is the copy's own, whatever box the search was given.
+/// [`region_by_clear_rays`] are, and the box is measured on the copy, whatever box the search was
+/// given or the body has locked.
 ///
 /// It shares neither its start nor its target with the rays at the edges, and it cannot run along
 /// what it meets. So where it reads the region that a ray at a glancing angle read, that region is
@@ -605,6 +606,8 @@ fn region_straight_at_a_plane(
         return Ok(None);
     }
     let mut copy = b.clone_standing_for_self()?;
+    // (a box locked before the body was changed may leave the start inside it)
+    copy.set_locked_bounding_box(None);
     let query = BrepQuery::new(query.effective_identity());
     let bounds = query.bounding_box(k, &mut copy)?;
     let (centre, half) = (
@@ -4307,11 +4310,16 @@ mod tests {
             assert!(outside.is_some());
             let query = BrepQuery::of_brep(&b);
             let regions = brep_regions(&b).unwrap();
-            assert_eq!(
-                region_straight_at_a_plane(&k, &query, &b, &regions).unwrap(),
-                outside,
-                "{axis:?}"
-            );
+            // (the second time with a stale box locked, of the far end and beyond)
+            let (end, beyond) = (origin + axis * 430.0, origin + axis * 450.0);
+            let stale = crate::geom::extent3d::Extent3d::from_points(end, beyond);
+            for locked in [None, Some(stale)] {
+                b.set_locked_bounding_box(locked);
+                let read = region_straight_at_a_plane(&k, &query, &b, &regions).unwrap();
+                assert_eq!(read, outside, "{axis:?} {locked:?}");
+                assert_eq!(b.locked_bounding_box(), locked);
+            }
+            b.set_locked_bounding_box(None);
             let bounds =
                 qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
             let edges = brep_edges(&b).unwrap();
