@@ -2014,7 +2014,7 @@ fn certified_planar_is_inner_shell(
 /// names, which leave the doubled faces out. A shell a Boolean's merge had closed wrongly, 220
 /// of its 224 faces with both sides in it, took a minute to come out undecided.
 ///
-/// (Not upstream, SolidCraft#39525) A ray that starts close to another face ([`NEAR_START`]), or
+/// (Not upstream, SolidCraft#39525) A ray that starts close to another face ([`near_start`]), or
 /// that misses the face it starts on, answers only where no other ray does. It starts on a
 /// sliver: two faces a few hundredths of a micron apart, which may even stand on the wrong side
 /// of each other, so that the ray leaves the shell where it should enter it. From any other
@@ -2133,14 +2133,27 @@ fn ray_targets(b: &Brep, faceuses: &[FaceuseId]) -> Result<(Vec<FaceId>, Vec<Fac
         .partition(|f| odd.get(f).copied().unwrap_or(false)))
 }
 
-/// How close to a ray's start, in tolerances of the face hit, another face makes the start one
-/// on a sliver ([`is_inner_shell`]). Wide on purpose: such a ray is only asked last.
-pub(crate) const NEAR_START: f64 = 100.0;
+/// How close to a ray's start, in the kernel's zone tolerances, another face makes the start one
+/// on a sliver ([`near_start`]). Wide on purpose: such a ray is only asked last.
+const NEAR_START: f64 = 100.0;
+
+/// How far from a ray's start on a face of tolerance `source` a hit on a face of tolerance
+/// `other` still makes the start one on a sliver ([`is_inner_shell`]): [`NEAR_START`] zone
+/// tolerances, or both faces' tolerances together where that is more. Faces further apart than
+/// their tolerances do not stand on the wrong side of each other.
+///
+/// Not a multiple of the faces' own tolerances: an imported face is loosened to its worst gap,
+/// and a hundred times 0.02 mm is wider than the small hollows of a casting. Every ray in such a
+/// hollow then started on a sliver, and to tell the hollow's place all of them were fired, three
+/// for each of its faces, where the first one tells it.
+pub(crate) fn near_start(k: &Kernel, source: f64, other: f64) -> f64 {
+    (NEAR_START * k.tolerances.zone_tol_3d).max(source + other)
+}
 
 /// Each face's tolerance and the hits on it of the line through `origin` along `direction`
 /// ([`line_parameters`]); a face whose intersection fails is skipped, as upstream. Also whether
-/// `origin`, a point of `source`, stands on a sliver: another face is hit within [`NEAR_START`]
-/// of its tolerances, on either side, or `source` itself is not hit there.
+/// `origin`, a point of `source`, stands on a sliver: another face is hit within [`near_start`]
+/// of it, on either side, or `source` itself is not hit there.
 fn ray_hits(
     k: &Kernel,
     b: &mut Brep,
@@ -2152,13 +2165,15 @@ fn ray_hits(
 ) -> Result<(Vec<FaceHits>, bool)> {
     let mut faces = Vec::new();
     let (mut on_source, mut near_another) = (!targets.contains(&source), false);
+    let source_tol = b.face(source)?.tolerance;
     for &f in targets {
         let tol = b.face(f)?.tolerance;
+        let reach = near_start(k, source_tol, tol);
         let held = caches.entry(f).or_default();
         k.work_counters.add_inner_shell_ray_solve();
         match line_parameters(k, b, f, held, origin, direction) {
             Ok(parameters) => {
-                let near = parameters.iter().any(|&(t, _)| t.abs() <= NEAR_START * tol);
+                let near = parameters.iter().any(|&(t, _)| t.abs() <= reach);
                 if f == source {
                     on_source |= near;
                 } else {
@@ -3029,6 +3044,30 @@ mod tests {
             is_inner_shell(&mut k, &mut far, &fus0),
             Err(SolidError::Cancelled { .. })
         ));
+    }
+
+    /// The side of a small round shell is told by as few rays on loose faces as on exact ones.
+    /// The cylinder is 0.8 mm wide and high. With faces loosened to 0.02 mm, as an import does,
+    /// each ray had another face within a hundred tolerances of its start, so all of them were
+    /// fired.
+    #[test]
+    fn loose_faces_take_no_more_rays_to_tell_a_shells_side() {
+        use crate::primitive::api_primitives::create_cylinder;
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Vec3::ZERO, 0.4, 0.8).unwrap();
+        for s in crate::topology::brep::p1::shells(&mut k, &b, None).unwrap() {
+            let uses = b.shell(s).unwrap().get_faceuses().unwrap();
+            let mut told = Vec::new();
+            for tolerance in [1e-5, 0.02] {
+                for &f in &crate::topology::brep::faces(&b, None).unwrap() {
+                    b.face_mut(f).unwrap().tolerance = tolerance;
+                }
+                k.work_counters.reset();
+                let inner = is_inner_shell(&mut k, &mut b, &uses).unwrap();
+                told.push((inner, k.work_counters.inner_shell_ray_solves()));
+            }
+            assert_eq!(told[0], told[1], "exact faces, loose faces");
+        }
     }
 
     #[test]

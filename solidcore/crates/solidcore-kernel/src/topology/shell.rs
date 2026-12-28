@@ -1903,6 +1903,12 @@ fn ray_brep_solve(
     ray_brep_solve_counted(k, b, line, tol).map(|(solutions, _)| solutions)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// The lines [`ray_brep_solve_counted`] solved against a B-rep on this thread.
+    static LINE_SOLVES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The solutions of a ray and how many object pairs the solve's local solvers solved
 /// (not upstream, #26758;
 /// [`crate::intersect::topology_solver::p1::TopologySolver::brep_curve_solve_counted`]).
@@ -1924,6 +1930,8 @@ fn ray_brep_solve_counted(
     use crate::intersect::topology_solver::p1::{CurveRef, TopologySolver};
     use crate::intersect::topology_solver::p2::TopologySolveOptions;
     use crate::topology::brep_cache::CacheObject;
+    #[cfg(test)]
+    LINE_SOLVES.with(|c| c.set(c.get() + 1));
     let query = crate::query::brep::BrepQuery::of_brep(b);
     let cache = query.cache(k, b)?;
     let identity = query.effective_identity();
@@ -1969,9 +1977,9 @@ fn limit_crossing<O>(
 
 /// (Not upstream, SolidCraft#39525) Whether `start`, a point of face `f`, stands on a sliver:
 /// another face crosses the line through it along `direction` within
-/// [`NEAR_START`](crate::topology::topology_traverser::NEAR_START) tolerances of `f`, on either
-/// side. Two such faces may stand on the wrong side of each other, and a ray from between them
-/// then counts one shell too many or too few. A line that cannot be solved is on none.
+/// [`near_start`](crate::topology::topology_traverser::near_start) of it, on either side. Two
+/// such faces may stand on the wrong side of each other, and a ray from between them then counts
+/// one shell too many or too few. A line that cannot be solved is on none.
 fn starts_on_sliver(
     k: &Kernel,
     b: &mut Brep,
@@ -1982,8 +1990,16 @@ fn starts_on_sliver(
 ) -> Result<bool> {
     use crate::curve::curve::Curve;
     use crate::curve::line::{BoundedLineOptions, Line};
+    use crate::geom::solution_array::SolutionType;
     use crate::topology::brep_cache::CacheObject;
-    let reach = crate::topology::topology_traverser::NEAR_START * b.face(f)?.tolerance;
+    use crate::topology::topology_traverser::near_start;
+    let tolerance = b.face(f)?.tolerance;
+    // as far as the loosest face can be near; each crossing is then held to its own face's
+    let mut loosest = tolerance;
+    for other in crate::topology::brep::faces(b, None)? {
+        loosest = loosest.max(b.face(other)?.tolerance);
+    }
+    let reach = near_start(k, tolerance, loosest);
     let line = Curve::from(Line::bounded(
         start,
         direction,
@@ -1997,11 +2013,20 @@ fn starts_on_sliver(
     let Checked::Value(crossings) = checked(ray_brep_solve(k, b, &line, tol))? else {
         return Ok(false);
     };
-    Ok(crossings
-        .as_slice()
-        .iter()
-        .filter_map(|s| s.objects.get(1).copied().flatten())
-        .any(|o| matches!(o, CacheObject::Face(other) | CacheObject::Surface(other) if other != f)))
+    for s in crossings.as_slice() {
+        let Some(CacheObject::Face(other) | CacheObject::Surface(other)) =
+            s.objects.get(1).copied().flatten()
+        else {
+            continue;
+        };
+        if other != f
+            && (s.solution_type == SolutionType::RangeOfValues
+                || s.start.param(0)?.abs() <= near_start(k, tolerance, b.face(other)?.tolerance))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// When a ray crosses two faces of disjoint shells whose separation along the ray exceeds
@@ -3619,6 +3644,80 @@ mod tests {
         );
         let (solutions, _) = ray_brep_solve_counted(&k, &mut b, &example, 1e-6).unwrap();
         assert_eq!(solutions.as_slice().len(), 1);
+    }
+
+    /// Every face of `b` loosened to `tolerance`, as the import of a STEP file loosens a face to
+    /// its worst gap.
+    fn loosen(b: &mut Brep, tolerance: f64) {
+        for f in crate::topology::brep::faces(b, None).unwrap() {
+            b.face_mut(f).unwrap().tolerance = tolerance;
+        }
+    }
+
+    /// The solid's outer shell and one of the shells inside it.
+    fn outer_and_hollow(k: &mut Kernel, b: &mut Brep) -> (ShellId, ShellId) {
+        let infinite = b.infinite_region();
+        let solid = crate::topology::brep::p1::regions(b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&r| Some(r) != infinite && b.region(r).unwrap().shells.len() > 1)
+            .unwrap();
+        let shells = b.region(solid).unwrap().shells.clone();
+        let mut largest = |s: ShellId, b: &Brep| {
+            let bx = crate::query::face::p1::calculate_shell_bounding_box(k, b, s, false).unwrap();
+            bx.size().length()
+        };
+        let outer = *shells
+            .iter()
+            .max_by(|&&a, &&c| largest(a, b).total_cmp(&largest(c, b)))
+            .unwrap();
+        (outer, shells.into_iter().find(|&s| s != outer).unwrap())
+    }
+
+    /// The first ray tells the place of a hollow, on loose faces as on exact ones: one line for
+    /// the ray and one that asks whether it starts on a sliver. The hollows here are 2 mm wide.
+    /// With faces loosened to 0.02 mm, all 18 rays of a hollow's six faces were fired (36
+    /// lines), as another face within a hundred tolerances made each one's start a sliver.
+    #[test]
+    fn one_ray_tells_a_hollow_with_loose_faces() {
+        let mut k = Kernel::default();
+        let mut b = cavity_grid_body(&mut k);
+        let (outer, hollow) = outer_and_hollow(&mut k, &mut b);
+        for tolerance in [1e-5, 0.02] {
+            loosen(&mut b, tolerance);
+            LINE_SOLVES.with(|c| c.set(0));
+            let inside = is_inner_shell_of(&mut k, &mut b, hollow, Some(outer)).unwrap();
+            assert_eq!(inside, SM_TRUE, "faces of tolerance {tolerance}");
+            let lines = LINE_SOLVES.with(std::cell::Cell::get);
+            assert_eq!(lines, 2, "lines solved, faces of tolerance {tolerance}");
+        }
+    }
+
+    /// A start is on a sliver within 100 zone tolerances (0.001 mm) of another face, or within
+    /// both faces' tolerances together where they are looser. The hollow is 0.03 mm high.
+    #[test]
+    fn a_hollow_thinner_than_its_faces_tolerances_is_a_sliver() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let outer = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let slit = create_box(&mut k, Point3::new(2.0, 2.0, 5.0), 6.0, 6.0, 0.03).unwrap();
+        let mut b = boolean_difference(&mut k, outer, slit).unwrap();
+        let start = Point3::new(4.0, 4.5, 5.0);
+        let floor = crate::topology::brep::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let bx =
+                    crate::query::face::p1::calculate_bounding_box(&k, &mut b, f, false).unwrap();
+                (bx.min().z - 5.0).abs() < 0.01 && (bx.max().z - 5.0).abs() < 0.01
+            })
+            .unwrap();
+        for (tolerance, sliver) in [(1e-5, false), (0.01, false), (0.02, true)] {
+            loosen(&mut b, tolerance);
+            let on = starts_on_sliver(&k, &mut b, floor, start, Vec3::Z, 1e-6).unwrap();
+            assert_eq!(on, sliver, "faces of tolerance {tolerance}");
+        }
     }
 
     /// The root cause of #26758, counted. An oblique ray's one box spans nearly the
