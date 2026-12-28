@@ -424,8 +424,8 @@ pub fn find_infinite_region(
                     .ok_or_else(|| failure(TopologyFailure::RayFoundNoRegion));
             };
             if meets_clearly(k, b, &hit, ray)? == Some(false) {
-                // (a long cylinder is met so by the ray at its nearest edge, whatever its place:
-                // one ray more, not all the clear rays, where that one reads the same)
+                // (the ray at the nearest edge meets most long cylinders at a glancing angle. One more
+                // ray, straight at a plane face, is enough where both read the same region)
                 let straight = region_straight_at_a_plane(k, query, b, &regions)?;
                 if straight.is_some() && straight == hit.region {
                     return Ok(straight);
@@ -571,25 +571,29 @@ fn ray_straight_at(
 /// ray straight at a plane face reads it: from just outside the box of `b`, along the normal of
 /// the plane, of any direction, that is nearest the side of the box it looks to. `None` for any
 /// other body (`regions` are those of `b`), without a plane face, and where the ray does not meet
-/// the inside of that very face before all else. The ray is fired at a copy, as those of
-/// [`region_by_clear_rays`] are, and the box is measured on the copy, whatever box the search was
-/// given or the body has locked.
+/// the inside of that very face before all else. The ray is fired at a copy with caches of its own,
+/// so nothing on `b` tells that it was asked, and the box is measured on the copy, whatever box the
+/// search was given or the body has locked.
 ///
 /// It shares neither its start nor its target with the rays at the edges, and it cannot run along
 /// what it meets. So where it reads the region that a ray at a glancing angle read, that region is
 /// the outside, and the many clear rays need not be fired. With more shells than one that does not
 /// follow: a void that reaches out through the wall of its solid is met first by both.
 ///
+/// It only saves the clear rays their work. So a copy, a box or a ray that fails decides nothing,
+/// as at a face whose trims cannot be read while the body is edited, and the clear rays are fired.
+///
 /// # Errors
 ///
-/// Those of the topology queries, the copy, its box, the inner point, and of the ray with no
-/// upstream status.
+/// Those of the topology queries; a cancellation.
 fn region_straight_at_a_plane(
     k: &Kernel,
     query: &BrepQuery<'_>,
     b: &Brep,
     regions: &[RegionId],
 ) -> Result<Option<RegionId>> {
+    use crate::query::face::p1::probe;
+
     if !is_one_closed_shell(b, regions)? {
         return Ok(None);
     }
@@ -605,11 +609,15 @@ fn region_straight_at_a_plane(
     if planes.is_empty() {
         return Ok(None);
     }
-    let mut copy = b.clone_standing_for_self()?;
+    let Some(mut copy) = probe(b.clone_for_trial())? else {
+        return Ok(None);
+    };
     // (a box locked before the body was changed may leave the start inside it)
     copy.set_locked_bounding_box(None);
     let query = BrepQuery::new(query.effective_identity());
-    let bounds = query.bounding_box(k, &mut copy)?;
+    let Some(bounds) = probe(query.bounding_box(k, &mut copy))? else {
+        return Ok(None);
+    };
     let (centre, half) = (
         (bounds.min() + bounds.max()) * 0.5,
         (bounds.max() - bounds.min()) * 0.5,
@@ -630,8 +638,9 @@ fn region_straight_at_a_plane(
     let Some(best) = best else { return Ok(None) };
     let (face, _, _) = best;
     let max_travel = crate::math::BIG_DOUBLE;
-    let hit = ray_straight_at(k, &mut copy, &query, &bounds, best, max_travel)?;
-    Ok(hit
+    let hit = ray_straight_at(k, &mut copy, &query, &bounds, best, max_travel);
+    Ok(probe(hit)?
+        .flatten()
         .filter(|hit| hit.intersection.face_object() == Some(EntityRef::Face(face)))
         .and_then(|hit| hit.region))
 }
@@ -4294,14 +4303,15 @@ mod tests {
     /// The outside of a long cylinder, straight or leaning, is told by the ray at its nearest edge,
     /// which runs almost along its wall, and one more straight at an end: far less work than the
     /// clear rays take, which a drill through a wide plate paid for each hole. A ball has no plane
-    /// to fire straight at, and a box with a void is not one closed shell.
+    /// to fire straight at, a box with a void is not one closed shell, and a cylinder whose wall
+    /// cannot be read while it is edited is left to the clear rays, without an error.
     #[test]
     fn a_long_cylinder_s_outside_is_told_without_the_clear_rays() {
         let mut k = Kernel::default();
         let origin = Point3::new(7.0, -3.0, 2.0);
         let lean = (Vec3::new(2.0, -1.0, 0.0), Vec3::new(3.0, 6.0, -5.0));
         for (x, y) in [(Vec3::X, Vec3::Y), lean] {
-            let frame = crate::geom::axis2_placement::Axis2Placement::new(origin, x, y);
+            let frame = Axis2Placement::new(origin, x, y);
             let axis = frame.z_axis();
             let mut b =
                 crate::primitive::api_primitives::create_cylinder_on(&mut k, &frame, 5.0, 440.0)
@@ -4310,8 +4320,9 @@ mod tests {
             assert!(outside.is_some());
             let query = BrepQuery::of_brep(&b);
             let regions = brep_regions(&b).unwrap();
-            // (the second time with a stale box locked, of the far end and beyond)
-            let (end, beyond) = (origin + axis * 430.0, origin + axis * 450.0);
+            // (the second time with a stale box locked, whose near side is inside the cylinder and
+            // nearest to its far end)
+            let (end, beyond) = (origin + axis * 435.0, origin + axis * 460.0);
             let stale = crate::geom::extent3d::Extent3d::from_points(end, beyond);
             for locked in [None, Some(stale)] {
                 b.set_locked_bounding_box(locked);
@@ -4346,9 +4357,14 @@ mod tests {
             crate::primitive::api_primitives::create_box(&mut k, corner, side, side, side).unwrap()
         };
         let (cube, inner) = (cube(0.0, 10.0), cube(3.0, 4.0));
+        // (and the body asked keeps no cache of it)
         let straight = |k: &Kernel, b: &Brep| {
             let regions = brep_regions(b).unwrap();
-            region_straight_at_a_plane(k, &BrepQuery::of_brep(b), b, &regions).unwrap()
+            let surfaces = || b.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+            surfaces().for_each(Surface::delete_trim_cache);
+            let read = region_straight_at_a_plane(k, &BrepQuery::of_brep(b), b, &regions).unwrap();
+            assert!(!surfaces().any(Surface::has_trim_cache));
+            read
         };
         assert_eq!(straight(&k, &ball), None);
         assert_eq!(straight(&k, &cube), cube.infinite_region());
@@ -4357,6 +4373,24 @@ mod tests {
         let hollow = hollow.unwrap().result;
         assert_eq!(brep_regions(&hollow).unwrap().len(), 3);
         assert_eq!(straight(&k, &hollow), None);
+        // (in the wall, the first edge use starts where the second does: its loop is open)
+        let mut opened =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 440.0)
+                .unwrap();
+        assert_eq!(straight(&k, &opened), opened.infinite_region());
+        let faces: Vec<FaceId> = opened.faces().ids().collect();
+        for face in faces {
+            let loopuses =
+                crate::topology::face::p4::upward_loopuses(&opened, face, false, None).unwrap();
+            let edgeuses =
+                crate::topology::loopuse::edgeuses(&opened, loopuses[0], None, None).unwrap();
+            if let [first, second, ..] = edgeuses[..] {
+                let start = opened.edgeuse(second).unwrap().vertexuse;
+                opened.edgeuse_mut(first).unwrap().vertexuse = start;
+            }
+        }
+        opened.set_editing_enabled(true);
+        assert_eq!(straight(&k, &opened), None);
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done
