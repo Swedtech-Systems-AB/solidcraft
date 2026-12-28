@@ -424,6 +424,12 @@ pub fn find_infinite_region(
                     .ok_or_else(|| failure(TopologyFailure::RayFoundNoRegion));
             };
             if meets_clearly(k, b, &hit, ray)? == Some(false) {
+                // (a long cylinder is met so by the ray at its nearest edge, whatever its place:
+                // one ray more, not all the clear rays, where that one reads the same)
+                let straight = region_straight_at_a_plane(k, query, b, &bounds)?;
+                if straight.is_some() && straight == hit.region {
+                    return Ok(straight);
+                }
                 if let Some(region) =
                     region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
                 {
@@ -460,9 +466,8 @@ fn exterior_from_planar_face(
     bounds: &crate::geom::extent3d::Extent3d,
     regions: &[RegionId],
 ) -> Result<Option<RegionId>> {
-    use crate::query::face::p1::probe;
     use crate::surface::surface::SurfaceKind;
-    use crate::topology::face::p2::{calculate_an_internal_point_snapshot, surface};
+    use crate::topology::face::p2::surface;
 
     let [a, c] = regions else { return Ok(None) };
     let [a] = b.region(*a)?.shells.as_slice() else {
@@ -506,9 +511,34 @@ fn exterior_from_planar_face(
             }
         }
     }
-    let Some((face, bound, outward)) = best else {
+    let Some(best) = best else {
         return Ok(None);
     };
+    Ok(ray_straight_at(k, b, query, bounds, best, max_travel)?
+        .and_then(|hit| hit.region)
+        .filter(|region| regions.contains(region)))
+}
+
+/// The hit on a face of the ray from just outside `bounds`, the box of `b`, straight at an inner
+/// point of a plane face: `(face, bound, outward)`, with `outward` the unit normal of the plane
+/// that points out of the box and `bound` the farthest the box reaches along it. `None` where the
+/// ray would be longer than `max_travel`, where the face has no inner point, and where the ray
+/// meets no face or meets an edge or a vertex first.
+///
+/// # Errors
+///
+/// Those of the inner point and of the ray with no upstream status.
+fn ray_straight_at(
+    k: &Kernel,
+    b: &mut Brep,
+    query: &BrepQuery<'_>,
+    bounds: &crate::geom::extent3d::Extent3d,
+    (face, bound, outward): (FaceId, f64, Vec3),
+    max_travel: f64,
+) -> Result<Option<RayFireResult>> {
+    use crate::query::face::p1::probe;
+    use crate::topology::face::p2::calculate_an_internal_point_snapshot;
+
     let Some(point) = probe(calculate_an_internal_point_snapshot(k, b, face))? else {
         return Ok(None);
     };
@@ -522,18 +552,70 @@ fn exterior_from_planar_face(
     if start.dot(outward) <= bound + tolerance {
         return Ok(None);
     }
-    let hit = crate::error::native_failure(query.ray_fire_live(
-        k,
-        b,
-        start,
-        -outward,
-        tolerance,
-        Some(travel + margin),
-    ))?;
-    Ok(hit
-        .filter(|hit| hit.intersection.face_object().is_some())
-        .and_then(|hit| hit.region)
-        .filter(|region| regions.contains(region)))
+    let limit = Some(travel + margin);
+    let hit = query.ray_fire_live(k, b, start, -outward, tolerance, limit);
+    Ok(crate::error::native_failure(hit)?.filter(|hit| hit.intersection.face_object().is_some()))
+}
+
+/// Not upstream (solidcraft#38764): the region outside `b`, whose box is `bounds`, as one ray
+/// straight at a plane face reads it: at the face nearest the side of the box it looks to, of any
+/// direction, from just outside the box. `None` without a plane face, and where the ray does not
+/// meet the inside of a face at a clear angle ([`meets_clearly`]) before all else. The ray is
+/// fired at a copy, as those of [`region_by_clear_rays`] are.
+///
+/// It shares neither its start nor its target with the rays at the edges, so where it reads the
+/// region that a ray at a glancing angle read, that region is the outside, and the many clear
+/// rays need not be fired.
+///
+/// # Errors
+///
+/// A cancellation; those of the copy, the inner point, and of the ray with no upstream status.
+fn region_straight_at_a_plane(
+    k: &Kernel,
+    query: &BrepQuery<'_>,
+    b: &Brep,
+    bounds: &crate::geom::extent3d::Extent3d,
+) -> Result<Option<RegionId>> {
+    let (centre, half) = (
+        (bounds.min() + bounds.max()) * 0.5,
+        (bounds.max() - bounds.min()) * 0.5,
+    );
+    let mut best = None;
+    let mut closest = crate::math::BIG_DOUBLE;
+    for &face in b.face_list() {
+        k.check_cancelled(OP)?;
+        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+            continue;
+        };
+        let crate::surface::surface::SurfaceKind::Plane(plane) = surface.kind() else {
+            continue;
+        };
+        let Ok(normal) = plane.position().z_axis().unitize() else {
+            continue;
+        };
+        let origin = plane.position().origin();
+        let reach = half.x * normal.x.abs() + half.y * normal.y.abs() + half.z * normal.z.abs();
+        for outward in [normal, -normal] {
+            let bound = centre.dot(outward) + reach;
+            let gap = (bound - origin.dot(outward)).abs();
+            if gap < closest {
+                closest = gap;
+                best = Some((face, bound, outward));
+            }
+        }
+    }
+    let Some(best) = best else { return Ok(None) };
+    let mut copy = b.clone_standing_for_self()?;
+    let query = BrepQuery::new(query.effective_identity());
+    let max_travel = crate::math::BIG_DOUBLE;
+    let Some(hit) = ray_straight_at(k, &mut copy, &query, bounds, best, max_travel)? else {
+        return Ok(None);
+    };
+    let (_, _, outward) = best;
+    if meets_clearly(k, &copy, &hit, -outward)? != Some(true) {
+        return Ok(None);
+    }
+    Ok(hit.region)
 }
 
 fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -4188,6 +4270,59 @@ mod tests {
         assert_eq!(
             region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start).unwrap(),
             outside
+        );
+    }
+
+    /// The outside of a long cylinder, straight or leaning, is told by the ray at its nearest edge,
+    /// which runs almost along its wall, and one more straight at an end: far less work than the
+    /// clear rays take, which a drill through a wide plate paid for each hole. A ball has no plane
+    /// to fire straight at.
+    #[test]
+    fn a_long_cylinder_s_outside_is_told_without_the_clear_rays() {
+        let mut k = Kernel::default();
+        let origin = Point3::new(7.0, -3.0, 2.0);
+        let lean = (Vec3::new(2.0, -1.0, 0.0), Vec3::new(3.0, 6.0, -5.0));
+        for (x, y) in [(Vec3::X, Vec3::Y), lean] {
+            let frame = crate::geom::axis2_placement::Axis2Placement::new(origin, x, y);
+            let axis = frame.z_axis();
+            let mut b =
+                crate::primitive::api_primitives::create_cylinder_on(&mut k, &frame, 5.0, 440.0)
+                    .unwrap();
+            let outside = b.infinite_region();
+            assert!(outside.is_some());
+            let query = BrepQuery::of_brep(&b);
+            let bounds =
+                qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+            assert_eq!(
+                region_straight_at_a_plane(&k, &query, &b, &bounds).unwrap(),
+                outside,
+                "{axis:?}"
+            );
+            let edges = brep_edges(&b).unwrap();
+            let start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
+            let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
+            let before = k.work_counters.line_solves();
+            let clear = region_by_clear_rays(&k, &query, &b, &edges, &parameters, start).unwrap();
+            let by_clear_rays = k.work_counters.line_solves() - before;
+            // (they may run almost along the wall themselves, and tell nothing then)
+            assert!(clear.is_none() || clear == outside, "{axis:?}: {clear:?}");
+            let before = k.work_counters.line_solves();
+            let found = find_infinite_region(&mut k, &mut b, &query, None, None).unwrap();
+            let by_two = k.work_counters.line_solves() - before;
+            assert_eq!(found, outside, "{axis:?}");
+            assert!(
+                0 < by_two && 4 * by_two < by_clear_rays,
+                "{axis:?}: {by_two} against {by_clear_rays}"
+            );
+        }
+        let ball =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let query = BrepQuery::of_brep(&ball);
+        let corner = Point3::new(10.0, 10.0, 10.0);
+        let bounds = crate::geom::extent3d::Extent3d::from_points(-corner, corner);
+        assert_eq!(
+            region_straight_at_a_plane(&k, &query, &ball, &bounds).unwrap(),
+            None
         );
     }
 
