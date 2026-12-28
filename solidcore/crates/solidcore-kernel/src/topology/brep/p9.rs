@@ -426,7 +426,7 @@ pub fn find_infinite_region(
             if meets_clearly(k, b, &hit, ray)? == Some(false) {
                 // (a long cylinder is met so by the ray at its nearest edge, whatever its place:
                 // one ray more, not all the clear rays, where that one reads the same)
-                let straight = region_straight_at_a_plane(k, query, b, &bounds)?;
+                let straight = region_straight_at_a_plane(k, query, b, &regions)?;
                 if straight.is_some() && straight == hit.region {
                     return Ok(straight);
                 }
@@ -469,17 +469,8 @@ fn exterior_from_planar_face(
     use crate::surface::surface::SurfaceKind;
     use crate::topology::face::p2::surface;
 
-    let [a, c] = regions else { return Ok(None) };
-    let [a] = b.region(*a)?.shells.as_slice() else {
+    if !is_one_closed_shell(b, regions)? {
         return Ok(None);
-    };
-    let [c] = b.region(*c)?.shells.as_slice() else {
-        return Ok(None);
-    };
-    for &shell in [a, c] {
-        if !b.shell(shell)?.is_faceuse_shell() || !b.shell(shell)?.is_closed(b, shell)? {
-            return Ok(None);
-        }
     }
 
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
@@ -517,6 +508,25 @@ fn exterior_from_planar_face(
     Ok(ray_straight_at(k, b, query, bounds, best, max_travel)?
         .and_then(|hit| hit.region)
         .filter(|region| regions.contains(region)))
+}
+
+/// Whether `regions`, those of `b`, are the two sides of one closed shell of faces: a solid in one
+/// piece and without a void, and what is outside it.
+fn is_one_closed_shell(b: &Brep, regions: &[RegionId]) -> Result<bool> {
+    let &[a, c] = regions else { return Ok(false) };
+    let sides = (
+        b.region(a)?.shells.as_slice(),
+        b.region(c)?.shells.as_slice(),
+    );
+    let (&[a], &[c]) = sides else {
+        return Ok(false);
+    };
+    for shell in [a, c] {
+        if !b.shell(shell)?.is_faceuse_shell() || !b.shell(shell)?.is_closed(b, shell)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The hit on a face of the ray from just outside `bounds`, the box of `b`, straight at an inner
@@ -557,43 +567,53 @@ fn ray_straight_at(
     Ok(crate::error::native_failure(hit)?.filter(|hit| hit.intersection.face_object().is_some()))
 }
 
-/// Not upstream (solidcraft#38764): the region outside `b`, whose box is `bounds`, as one ray
-/// straight at a plane face reads it: at the face nearest the side of the box it looks to, of any
-/// direction, from just outside the box. `None` without a plane face, and where the ray does not
-/// meet the inside of a face at a clear angle ([`meets_clearly`]) before all else. The ray is
-/// fired at a copy, as those of [`region_by_clear_rays`] are.
+/// Not upstream (solidcraft#38764): the region outside `b`, a solid of one closed shell, as one
+/// ray straight at a plane face reads it: from just outside the box of `b`, along the normal of
+/// the plane, of any direction, that is nearest the side of the box it looks to. `None` for any
+/// other body (`regions` are those of `b`), without a plane face, and where the ray does not meet
+/// the inside of that very face before all else. The ray is fired at a copy, as those of
+/// [`region_by_clear_rays`] are, and the box is the copy's own, whatever box the search was given.
 ///
-/// It shares neither its start nor its target with the rays at the edges, so where it reads the
-/// region that a ray at a glancing angle read, that region is the outside, and the many clear
-/// rays need not be fired.
+/// It shares neither its start nor its target with the rays at the edges, and it cannot run along
+/// what it meets. So where it reads the region that a ray at a glancing angle read, that region is
+/// the outside, and the many clear rays need not be fired. With more shells than one that does not
+/// follow: a void that reaches out through the wall of its solid is met first by both.
 ///
 /// # Errors
 ///
-/// A cancellation; those of the copy, the inner point, and of the ray with no upstream status.
+/// Those of the topology queries, the copy, its box, the inner point, and of the ray with no
+/// upstream status.
 fn region_straight_at_a_plane(
     k: &Kernel,
     query: &BrepQuery<'_>,
     b: &Brep,
-    bounds: &crate::geom::extent3d::Extent3d,
+    regions: &[RegionId],
 ) -> Result<Option<RegionId>> {
+    if !is_one_closed_shell(b, regions)? {
+        return Ok(None);
+    }
+    let mut planes = Vec::new();
+    for &face in b.face_list() {
+        let surface = crate::topology::face::p2::surface(b, face)?.map(Surface::kind);
+        if let Some(crate::surface::surface::SurfaceKind::Plane(plane)) = surface {
+            if let Ok(normal) = plane.position().z_axis().unitize() {
+                planes.push((face, normal, plane.position().origin()));
+            }
+        }
+    }
+    if planes.is_empty() {
+        return Ok(None);
+    }
+    let mut copy = b.clone_standing_for_self()?;
+    let query = BrepQuery::new(query.effective_identity());
+    let bounds = query.bounding_box(k, &mut copy)?;
     let (centre, half) = (
         (bounds.min() + bounds.max()) * 0.5,
         (bounds.max() - bounds.min()) * 0.5,
     );
     let mut best = None;
     let mut closest = crate::math::BIG_DOUBLE;
-    for &face in b.face_list() {
-        k.check_cancelled(OP)?;
-        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
-            continue;
-        };
-        let crate::surface::surface::SurfaceKind::Plane(plane) = surface.kind() else {
-            continue;
-        };
-        let Ok(normal) = plane.position().z_axis().unitize() else {
-            continue;
-        };
-        let origin = plane.position().origin();
+    for (face, normal, origin) in planes {
         let reach = half.x * normal.x.abs() + half.y * normal.y.abs() + half.z * normal.z.abs();
         for outward in [normal, -normal] {
             let bound = centre.dot(outward) + reach;
@@ -605,17 +625,12 @@ fn region_straight_at_a_plane(
         }
     }
     let Some(best) = best else { return Ok(None) };
-    let mut copy = b.clone_standing_for_self()?;
-    let query = BrepQuery::new(query.effective_identity());
+    let (face, _, _) = best;
     let max_travel = crate::math::BIG_DOUBLE;
-    let Some(hit) = ray_straight_at(k, &mut copy, &query, bounds, best, max_travel)? else {
-        return Ok(None);
-    };
-    let (_, _, outward) = best;
-    if meets_clearly(k, &copy, &hit, -outward)? != Some(true) {
-        return Ok(None);
-    }
-    Ok(hit.region)
+    let hit = ray_straight_at(k, &mut copy, &query, &bounds, best, max_travel)?;
+    Ok(hit
+        .filter(|hit| hit.intersection.face_object() == Some(EntityRef::Face(face)))
+        .and_then(|hit| hit.region))
 }
 
 fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -4276,7 +4291,7 @@ mod tests {
     /// The outside of a long cylinder, straight or leaning, is told by the ray at its nearest edge,
     /// which runs almost along its wall, and one more straight at an end: far less work than the
     /// clear rays take, which a drill through a wide plate paid for each hole. A ball has no plane
-    /// to fire straight at.
+    /// to fire straight at, and a box with a void is not one closed shell.
     #[test]
     fn a_long_cylinder_s_outside_is_told_without_the_clear_rays() {
         let mut k = Kernel::default();
@@ -4291,13 +4306,14 @@ mod tests {
             let outside = b.infinite_region();
             assert!(outside.is_some());
             let query = BrepQuery::of_brep(&b);
-            let bounds =
-                qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+            let regions = brep_regions(&b).unwrap();
             assert_eq!(
-                region_straight_at_a_plane(&k, &query, &b, &bounds).unwrap(),
+                region_straight_at_a_plane(&k, &query, &b, &regions).unwrap(),
                 outside,
                 "{axis:?}"
             );
+            let bounds =
+                qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
             let edges = brep_edges(&b).unwrap();
             let start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
             let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
@@ -4317,13 +4333,22 @@ mod tests {
         }
         let ball =
             crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
-        let query = BrepQuery::of_brep(&ball);
-        let corner = Point3::new(10.0, 10.0, 10.0);
-        let bounds = crate::geom::extent3d::Extent3d::from_points(-corner, corner);
-        assert_eq!(
-            region_straight_at_a_plane(&k, &query, &ball, &bounds).unwrap(),
-            None
-        );
+        let mut cube = |at: f64, side: f64| {
+            let corner = Point3::new(at, at, at);
+            crate::primitive::api_primitives::create_box(&mut k, corner, side, side, side).unwrap()
+        };
+        let (cube, inner) = (cube(0.0, 10.0), cube(3.0, 4.0));
+        let straight = |k: &Kernel, b: &Brep| {
+            let regions = brep_regions(b).unwrap();
+            region_straight_at_a_plane(k, &BrepQuery::of_brep(b), b, &regions).unwrap()
+        };
+        assert_eq!(straight(&k, &ball), None);
+        assert_eq!(straight(&k, &cube), cube.infinite_region());
+        let difference = crate::geom::a_object::BooleanOperation::Difference;
+        let hollow = crate::boolean::api_brep::boolean(&mut k, cube, inner, difference);
+        let hollow = hollow.unwrap().result;
+        assert_eq!(brep_regions(&hollow).unwrap().len(), 3);
+        assert_eq!(straight(&k, &hollow), None);
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done
