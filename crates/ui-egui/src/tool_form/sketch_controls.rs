@@ -54,7 +54,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
                     }
                     let response = ui_kit::button(ui, label, ui_kit::Button::Enabled(enabled));
                     crate::scenario::publish_target(target, response.rect);
-                    *clicked = response.clicked();
+                    *clicked = response.clicked() || super::adapter::changed(ui.ctx(), target);
                 }
             });
         }
