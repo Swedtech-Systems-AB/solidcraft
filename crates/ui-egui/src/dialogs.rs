@@ -1075,6 +1075,8 @@ pub struct Dialog {
     pub(crate) pick_refused: Option<&'static str>,
     /// A right-click in the viewport asked for OK ([`right_click`]); taken on the next frame.
     pub(crate) confirm: bool,
+    /// [`ask_about_missing_picks`] asked, not OK: dropping the missing picks applies nothing.
+    asked_ahead: bool,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
     reset_scroll: bool,
@@ -1634,6 +1636,7 @@ impl Dialog {
             awaiting_pick: false,
             pick_refused: None,
             confirm: false,
+            asked_ahead: false,
             collapsed: false,
             reset_scroll: true,
             preview_enabled: true,
@@ -7449,6 +7452,20 @@ fn missing_refusal(d: &Dialog) -> Option<&'static str> {
     (d.missing_rows(0) > 0).then_some(if matches!(d.kind, Kind::Fillet { .. }) { MISSING_EDGES } else { MISSING_BODIES })
 }
 
+/// Say what OK would ask first, before anybody presses it: saved picks that no longer exist, with
+/// the button that drops them. For a program that shows the form ([`SolveApp::tool_form`]) with an
+/// OK of its own; the button then only drops them. Returns whether the dialog says something new.
+pub fn ask_about_missing_picks(app: &mut SolveApp) -> bool {
+    let Some(mut d) = app.dialog.take() else { return false };
+    let why = missing_refusal(&d).filter(|_| d.error.is_none());
+    if let Some(why) = why {
+        d.refuse(app, why.to_string());
+        d.asked_ahead = true;
+    }
+    app.dialog = Some(d);
+    why.is_some()
+}
+
 /// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
 fn missing_edge_label(s: &Session, p: Vec3) -> String {
     let at = [p.x, p.y, p.z].map(|v| crate::length_input::shown(&s.doc, v)).join(", ");
@@ -7577,7 +7594,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 d.missing_bodies.clear();
                 d.error = None;
                 d.refused = None;
-                d.confirm = true;
+                d.confirm = !std::mem::take(&mut d.asked_ahead);
                 ctx.request_repaint();
                 return;
             }
@@ -9550,6 +9567,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let nothing_to_run = crate::dialogs_move::nothing_to_run(app, &d);
         // Saved picks that no longer exist are not dropped unasked (#26245, #37850).
         let missing = missing_refusal(&d);
+        d.asked_ahead = false;
         // Edit Text applies its own way: its live changes and OK are one undo step.
         let run = match &mut d.kind {
             _ if missing.is_some() => missing.map(|why| Err(why.to_string())),

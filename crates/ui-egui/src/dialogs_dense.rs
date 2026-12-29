@@ -3920,6 +3920,19 @@ mod tests {
         let error = |h: &Harness| h.app.session.model.result(round).and_then(|r| r.error.clone());
         assert!(error(&h).is_some_and(|e| e.contains("reselect")), "{:?}", error(&h));
 
+        // Asked ahead of OK, once: the button drops them, and nothing is applied.
+        h.app.edit_feature(round);
+        h.frames(4);
+        assert!(ask_about_missing_picks(&mut h.app) && !ask_about_missing_picks(&mut h.app));
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dialog:drop_missing_edges"}})).unwrap();
+        h.frames(10);
+        let d = h.app.dialog.as_ref().expect("the dialog stays open");
+        assert!(d.missing_edges.is_empty() && d.error.is_none(), "{:?}", d.error);
+        assert!(!ask_about_missing_picks(&mut h.app));
+        assert_eq!(h.app.session.doc.feature(round).map(|f| f.edge_names.len()), Some(5));
+        cancel(&mut h.app);
+
         h.app.edit_feature(round);
         h.frames(4);
         let d = h.app.dialog.as_ref().unwrap();
