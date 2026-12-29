@@ -2229,18 +2229,30 @@ pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_q
     }
     app.prefs_window
         .drawn_quality
-        .unwrap_or_else(|| solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default())
+        .unwrap_or_else(|| preferred_quality(app))
 }
 
 /// Settings that follow the preferences every frame: the theme when it follows the system, and
 /// the interface scale.
 pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
+    apply_to_designs(app);
+    apply_to_program(app);
+    apply_to_window(app, ctx);
+}
+
+/// The part of [`apply`] that sets how the open designs are built and which plugins they run.
+fn apply_to_designs(app: &mut SolveApp) {
     sync_surface_analysis(app);
     crate::plugins::sync_policy(app);
-    apply_network(&app.preferences);
     // The features computed from now on are checked as the preference says.
     app.session.set_validation(app.preferences.validation);
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
+}
+
+/// The part of [`apply`] that sets something for the whole program: every window in it, and
+/// everything else that builds or reads a design in it, goes by these.
+fn apply_to_program(app: &mut SolveApp) {
+    apply_network(&app.preferences);
     // The profiler records while the preference is on (switched when it changes; at start-up only
     // when on, so SOLIDCRAFT_PROFILE=1 is not undone by the default).
     let profile = app.preferences.profile_operations;
@@ -2254,10 +2266,25 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     apply_file_limits(&app.preferences);
     apply_sketch_limit(&app.preferences);
     apply_tolerance_heal(&app.preferences);
-    // The viewport's display quality (an unknown saved value draws at Normal).
-    let quality = solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default();
-    solidcraft_engine::doc::display_quality::set_current(quality);
-    app.prefs_window.drawn_quality = Some(quality);
+    // The viewport's display quality.
+    solidcraft_engine::doc::display_quality::set_current(preferred_quality(app));
+}
+
+/// Whether [`apply_to_program`] ran for this window: it notes the kernel and profiler it set.
+#[cfg(test)]
+pub(crate) fn reached_the_program(app: &SolveApp) -> bool {
+    app.prefs_window.applied_kernel.is_some() || app.prefs_window.applied_profile.is_some()
+}
+
+/// The display quality the preferences ask for (an unknown saved value draws at Normal).
+fn preferred_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
+    solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default()
+}
+
+/// The part of [`apply`] that reaches this window alone: what its views are drawn at, its theme
+/// and its scale. Nothing here changes another window, a design or the program.
+pub(crate) fn apply_to_window(app: &mut SolveApp, ctx: &egui::Context) {
+    app.prefs_window.drawn_quality = Some(preferred_quality(app));
     // The view's up axis follows the preference (set in the dialog, by ui.prefs or loaded).
     if app.prefs_window.applied_up.as_deref() != Some(app.preferences.up_axis.as_str()) {
         up_axis_changed(app);

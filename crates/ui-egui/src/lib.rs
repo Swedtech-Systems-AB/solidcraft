@@ -7263,6 +7263,15 @@ impl SolveApp {
         self.apply_look(ctx);
     }
 
+    /// [`Self::apply_preferences`] for a window inside a program that is not this app, such as a
+    /// server that opens a tool's window: the look, scale and drawing of this window only. The
+    /// program's own limits, network rules, kernel, display quality and profiler stay as the
+    /// program set them, and so does how the session it handed over builds.
+    pub fn apply_window_preferences(&mut self, ctx: &egui::Context) {
+        prefs::apply_to_window(self, ctx);
+        self.apply_look(ctx);
+    }
+
     /// Release pictures whose views no longer belong to any window. Native hosts call this
     /// after all child scopes restore the root; Web calls it after its single root UI pass.
     /// Keeping hidden/live slots avoids consuming their pending CPU scenes a second time.
