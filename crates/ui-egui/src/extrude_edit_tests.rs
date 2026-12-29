@@ -50,6 +50,28 @@ fn clearing_edited_extrude_offset_keeps_the_field_available_for_replacement() {
     }
 }
 
+/// A length typed without a unit keeps its size when the design's unit changes under the window,
+/// and picks go where the changed design has them; one that is gone is let go.
+#[test]
+fn a_window_goes_on_over_a_changed_design() {
+    let mut h = make(json!({}));
+    h.app.run("sketch.edit", json!({"sketch":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[20,0],"p1":[30,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    let pick = |index| solidcraft_engine::Sel::Profile { sketch, index };
+    h.app.session.selection = vec![pick(0), pick(1)];
+    h.app.start("solid.extrude");
+    let mut dialog = h.app.dialog.take().unwrap();
+    let crate::dialogs::Kind::Extrude { distance, .. } = &mut dialog.kind else { panic!("extrude") };
+    *distance = "7".into();
+    dialog.write_out_units(&h.app.session.doc);
+    let crate::dialogs::Kind::Extrude { distance, .. } = &dialog.kind else { panic!("extrude") };
+    assert_eq!(distance, "7 mm");
+    dialog.follow_picks(|sel| (*sel == pick(1)).then(|| pick(0)));
+    assert_eq!(dialog.inputs[0].items, [pick(0)]);
+}
+
 /// An edit rebuilds one feature. A face picked beside the profile would be an extrude of its own:
 /// the edit is refused, and the feature is not rebuilt with a part of what was picked.
 #[test]

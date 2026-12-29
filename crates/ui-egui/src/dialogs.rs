@@ -4308,6 +4308,39 @@ impl Dialog {
         self.sync_material(s);
     }
 
+    /// Write the unit after every length typed without one, as `doc` reads it now: `10` in a design
+    /// in inches is `10 in`. For OK, and for a program that shows the window on, over a design
+    /// whose unit changed meanwhile: what was typed keeps the size it had.
+    pub fn write_out_units(&mut self, doc: &solidcraft_engine::doc::Document) {
+        for value in crate::length_input::fields(doc, &mut self.kind) {
+            *value = crate::length_input::expression(doc, value, ValueKind::Length);
+        }
+        crate::length_input::extra(&mut self.extra, |e| crate::length_input::expression(doc, e, ValueKind::Length));
+    }
+
+    /// Give every pick the place it has in another state of the design: a face or edge is its
+    /// number in its body, which a change before it shifts. `now` says where a pick is, or `None`
+    /// when it is gone; then the window holds it no longer, and whoever asks tells the person.
+    pub fn follow_picks(&mut self, mut now: impl FnMut(&Sel) -> Option<Sel>) {
+        let mut follow = |items: &mut Vec<Sel>| *items = items.iter().filter_map(&mut now).collect();
+        follow(&mut self.picked_edges);
+        for input in &mut self.inputs {
+            follow(&mut input.items);
+            follow(&mut input.chain_written);
+            let mut seeds = Vec::new();
+            for (pick, chain) in input.chain_seeds.drain(..) {
+                let mut pick = vec![pick];
+                follow(&mut pick);
+                let chain = chain.map(|mut chain| {
+                    follow(&mut chain);
+                    chain
+                });
+                seeds.extend(pick.into_iter().map(|pick| (pick, chain.clone())));
+            }
+            input.chain_seeds = seeds;
+        }
+    }
+
     /// The edges and faces picked in Fillet or Chamfer, without what Tangent Chain adds to them.
     pub fn picks_before_chains(&self) -> &[Sel] {
         &self.picked_edges
@@ -11970,10 +12003,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     // it has when editing one; an edit that gives another name renames it after the rebuild.
     let rename = feature_dialog_rename(app, &mut normalized)?;
     normalized.sync_material(&app.session);
-    for value in crate::length_input::fields(&app.session.doc, &mut normalized.kind) {
-        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
-    }
-    crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    normalized.write_out_units(&app.session.doc);
     let mut cmds = dialog_commands_for(app, &normalized, preview)?;
     apply_keep_removed(d, &mut cmds);
     apply_body_name(app, d, &mut cmds);
