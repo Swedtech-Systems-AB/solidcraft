@@ -311,6 +311,51 @@ fn a_revolves_axis_stays_when_its_component_was_moved_and_captured_later() {
     }
 }
 
+/// A program with an OK of its own runs [`crate::dialogs::commands_ok_runs`] on the whole design and
+/// gets what the OK button makes. The window's own commands are for the design as it shows it: here
+/// their axis is where the component was before it was moved.
+#[test]
+fn another_programs_ok_makes_what_the_ok_button_makes() {
+    let made = |button: bool| {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app
+            .run("solid.revolve", json!({"sketch":"Profile","profiles":[0],"axis":"Y","angle":"90 deg","operation":"new","name":"Turn","body_name":"Main"}))
+            .unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":[0,40,0],"axis":[0,0,1],"angle":"90 deg","capture":false})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+        let mut whole = h.app.session.scratch();
+        h.frames(4);
+        open(&mut h);
+        let mut dialog = h.app.dialog.take().unwrap();
+        dialog.active = 1;
+        dialog.pick(&h.app.session, Sel::Axis { name: "X".into(), feature: None });
+        let shown = apply_commands(&h.app, &dialog).unwrap();
+        let commands = crate::dialogs::commands_ok_runs(&h.app, &dialog).unwrap();
+        assert_ne!(shown[0].1["params"]["axis"], commands[0].1["params"]["axis"], "the premise: OK has something to carry");
+        h.app.dialog = Some(dialog);
+        h.frames(4);
+        if button {
+            h.step(&json!({"widget":"OK"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            whole = h.app.session.scratch();
+        } else {
+            for (command, params) in &commands {
+                whole.execute(command, params).unwrap();
+            }
+        }
+        let state = whole.world_state().unwrap();
+        let bounds = state.body("Main").unwrap().mesh().bounds();
+        (serde_json::to_value(&whole.doc.find_feature("Turn").unwrap().kind).unwrap(), bounds.min, bounds.max)
+    };
+    let (button, own) = (made(true), made(false));
+    assert_eq!(button.0, own.0);
+    assert!(button.1.dist(own.1) < 1e-9 && button.2.dist(own.2) < 1e-9, "{button:?} {own:?}");
+}
+
 /// A revolve about the design's Y in a component that was moved before it, moved and captured again
 /// after it, or moved back: Edit Feature with OK turns about the line that was shown, with the axis
 /// left alone or Y picked again (#37646).

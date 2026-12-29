@@ -1324,18 +1324,49 @@ impl DialogComputation {
     fn compute(mut self) -> Result<solidcraft_engine::ComputedCommands, String> {
         match self.editing {
             Some(state) => {
-                let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
-                for (_, params) in self.cmds.iter_mut().filter(|(command, params)| command == "timeline.redefine" && revolves(params)) {
-                    // As OK builds it: with a parameter changed while the window was open.
-                    let whole = self.session.with_changed_parameters(&state.source, state.original.scratch()).map_err(|e| e.to_string())?;
-                    carry_revolve_axis(&self.session, &whole, params);
-                }
+                for_the_whole_design(&self.session, &state, &mut self.cmds)?;
                 self.session.compute_editor_commands(&self.cmds, &state.source, state.original)
             }
             None => self.session.compute_commands(&self.cmds, self.marker),
         }
         .map_err(|e| e.to_string())
     }
+}
+
+/// Turn the commands of an edit, made from the design as the window shows it (rolled back to the
+/// edited feature), into those for the whole design, which OK changes.
+fn for_the_whole_design(shown: &Session, editing: &EditingState, cmds: &mut [(String, Value)]) -> Result<(), String> {
+    let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
+    for (_, params) in cmds.iter_mut().filter(|(command, params)| command == "timeline.redefine" && revolves(params)) {
+        // As OK builds it: with a parameter changed while the window was open.
+        let whole = shown.with_changed_parameters(&editing.source, editing.original.scratch()).map_err(|e| e.to_string())?;
+        carry_revolve_axis(shown, &whole, params);
+    }
+    Ok(())
+}
+
+/// What the OK button of `d` runs on the whole design, for a program with an OK of its own that
+/// runs or keeps the commands itself: [`apply_commands`], and all that OK does between them and
+/// the design. Empty when OK would only close the window (a Move that moves nothing).
+///
+/// # Errors
+/// Why OK applies nothing now: an input is missing, saved picks no longer exist, or the window is
+/// still choosing its operation.
+pub fn commands_ok_runs(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    if let Some(why) = missing_refusal(d) {
+        return Err(why.into());
+    }
+    if d.op_auto.pending {
+        return Err("the operation is still being chosen".into());
+    }
+    let mut cmds = apply_commands(app, d)?;
+    if d.editing.is_some()
+        && d.previews()
+        && let Some(state) = &app.editing_state
+    {
+        for_the_whole_design(&app.session, state, &mut cmds)?;
+    }
+    Ok(cmds)
 }
 
 fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCommands, d: &Dialog) -> Result<(), String> {
