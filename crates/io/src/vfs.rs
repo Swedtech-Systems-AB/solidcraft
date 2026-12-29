@@ -1851,6 +1851,15 @@ mod tests {
         }
     }
 
+    /// Work handed to another thread reads what its caller may read there, and no more.
+    #[test]
+    fn work_carried_to_another_thread_keeps_its_callers_rules() {
+        let file = super::temp_dir().join("solidcraft-carried-rules.txt").to_string_lossy().into_owned();
+        let ask = |file: String| std::thread::spawn(super::ThreadContext::carried(move || super::check(&file).is_ok())).join().unwrap();
+        assert!(ask(file.clone()), "a caller without rules");
+        assert!(!super::scoped(Some(super::PathScope::default()), || ask(file.clone())), "a caller that may read nothing");
+    }
+
     /// A path refused on a worker thread an evaluation or a link read starts counts for the
     /// caller, so a plugin host sees it (#25682).
     #[test]

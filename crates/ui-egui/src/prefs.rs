@@ -2227,9 +2227,7 @@ pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_q
     if crate::file_load::browser_preview(app) {
         return solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
     }
-    app.prefs_window
-        .drawn_quality
-        .unwrap_or_else(|| preferred_quality(app))
+    app.prefs_window.drawn_quality.unwrap_or_else(|| preferred_quality(app))
 }
 
 /// Settings that follow the preferences every frame: the theme when it follows the system, and

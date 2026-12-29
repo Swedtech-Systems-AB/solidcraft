@@ -323,7 +323,10 @@ fn another_programs_ok_makes_what_the_ok_button_makes() {
         h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app
-            .run("solid.revolve", json!({"sketch":"Profile","profiles":[0],"axis":"Y","angle":"90 deg","operation":"new","name":"Turn","body_name":"Main"}))
+            .run(
+                "solid.revolve",
+                json!({"sketch":"Profile","profiles":[0],"axis":"Y","angle":"90 deg","operation":"new","name":"Turn","body_name":"Main"}),
+            )
             .unwrap();
         h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":[0,40,0],"axis":[0,0,1],"angle":"90 deg","capture":false})).unwrap();
         h.app.run("component.capture_position", json!({})).unwrap();
