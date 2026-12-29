@@ -2169,6 +2169,12 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
 /// way, and a result that stays a surface. One that does holds nothing where its shells close, as
 /// [`as_surface`] makes a solid, so [`Body::is_surface`] says a surface and its volume is 0; a
 /// later stitch of it makes the solid. Its faces, edges and history are the stitch's.
+///
+/// With `how.requested`, `tol` is the gap limit in both sewing passes, and a gap wider than a body
+/// may have is refused ([`within_widest_gap`]). With no limit given (`tol` not positive) the sheets
+/// join as [`stitch`] joins them: the working tolerance is this adapter's own choice, not a gap the
+/// user asked to keep open, so edges that meet within their own stated tolerances (a tangent
+/// Boundary Surface's fitted side on the wall it follows) join.
 pub fn stitch_sheets(bodies: &[&Body], tol: f64, how: SheetStitch) -> Result<Body> {
     let side = if how.first_side { SheetSide::FirstFace } else { SheetSide::MostFaces };
     stitch_using(bodies, tol, Sew::Facing { requested: how.requested, one_way: how.one_way, side }, how.stays_surface, None)
@@ -2266,6 +2272,13 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, 
 }
 
 fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
+    let command = matches!(sew, Sew::Facing { requested: true, .. });
+    // Only a limit someone gave is a hard one (#38961).
+    let given = tol.is_finite() && tol > 0.0;
+    let sew = match sew {
+        Sew::Facing { requested, one_way, side } => Sew::Facing { requested: requested && given, one_way, side },
+        sew => sew,
+    };
     let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
     // Each face of the joined record by its body's rank.
     let rank: Option<Vec<usize>> = rank.map(|rank| {
@@ -2287,7 +2300,7 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
         let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, sew, rank.as_deref())?;
         (kept(body)?, h)
     };
-    if matches!(sew, Sew::Facing { requested: true, .. }) {
+    if command {
         within_widest_gap(body.record())?;
     }
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
