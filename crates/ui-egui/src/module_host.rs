@@ -299,6 +299,19 @@ impl SolveApp {
         self.module_presentation.search = Some(Described { module: search.id().clone(), role: search.role(), instance: search.instance(), root });
     }
 
+    /// The open tool's form as it was last laid out, for a host that shows it in a window of its own.
+    /// Its texts are in the language it was laid out in.
+    pub fn tool_form(&self, ctx: &egui::Context) -> Option<Described> {
+        let open = |instance: &InstanceEpoch| instance.module == "tool" && tool_panel_open(self.dialog.as_ref(), &self.plugin_menu, instance);
+        crate::tool_form::adapter::descriptions(ctx, open).into_iter().next()
+    }
+
+    /// Hand `intent` to the open tool's form, which takes it as it is laid out next.
+    pub fn post_tool_intent(&self, ctx: &egui::Context, intent: crate::ui_intent::Intent) -> ToolReceipt {
+        let open = |instance: &InstanceEpoch| tool_panel_open(self.dialog.as_ref(), &self.plugin_menu, instance);
+        ToolReceipt(crate::tool_form::adapter::enqueue_if(ctx, intent, open))
+    }
+
     /// Whether the app wants a module on screen now (Classic placement, D4).
     fn module_wanted(&self, id: &str) -> bool {
         match id {
@@ -441,6 +454,22 @@ fn status_spoken(node: &str, shown: &str) -> Option<String> {
         "status/units" => Some(solidcraft_ui_text::format("browser.units", &[("units", shown)])),
         "status/navigation" => Some(solidcraft_ui_text::format("status.navigation", &[("mapping", shown)])),
         _ => None,
+    }
+}
+
+/// What became of an intent given to a tool's form ([`SolveApp::post_tool_intent`]).
+pub struct ToolReceipt(crate::tool_form::adapter::Receipt);
+
+impl ToolReceipt {
+    /// `None` until the form has been laid out with it.
+    pub fn outcome(&self) -> Option<crate::ui_intent::IntentOutcome> {
+        use crate::tool_form::adapter::Status;
+        use crate::ui_intent::IntentOutcome;
+        Some(match self.0.get()? {
+            Status::Handled => IntentOutcome::Handled(Vec::new()),
+            Status::Stale => IntentOutcome::Stale,
+            Status::Invalid => IntentOutcome::Invalid,
+        })
     }
 }
 

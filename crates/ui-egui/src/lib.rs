@@ -348,6 +348,7 @@ pub(crate) mod import_report;
 #[cfg(test)]
 mod joint_drive_ahead_tests;
 mod module_host;
+pub use module_host::ToolReceipt;
 mod modules;
 pub mod mouse_gesture;
 #[cfg(test)]
