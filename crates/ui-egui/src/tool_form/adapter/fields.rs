@@ -5,7 +5,7 @@ use crate::tool_form::{Accessory as A, Content as C, Control as K, Element as E,
 use crate::ui_intent::{
     Action, ActionRef, Availability, Cardinality, ChoiceOption, CommitPolicy, TextRole, UiAction, ValueData as Data, ValueNode, ValueType as Ty,
 };
-use solidcraft_ui_intent::form::{GeometryPick, PickOutcome};
+use solidcraft_ui_intent::form::{CardDelete, GeometryPick, PickOutcome};
 use std::ops::RangeInclusive;
 
 pub(super) fn text(s: &str) -> Text {
@@ -217,6 +217,18 @@ impl Panel {
         action(label, enabled, false, help)
     }
 
+    /// A card or a group: its fields, then its delete button.
+    fn removable(&mut self, id: &NodeId, label: &str, children: &mut [Field<'_>], delete: Option<&CardDelete<'_>>, enabled: bool) -> NodeKind {
+        let mut nodes: Vec<_> = children.iter_mut().filter_map(|f| self.field(id, f, enabled)).collect();
+        if let Some(delete) = delete
+            && let Some(id) = child(id, "delete")
+        {
+            let kind = self.button(&id, delete.target, delete.tooltip, enabled, None);
+            nodes.push(Node { id, kind, hints: Default::default() });
+        }
+        group(Some(label), nodes)
+    }
+
     /// A pick box: what a click on it, on its clear and list buttons, on its Tangent Chain and on
     /// each item listed does. The picks themselves are made in the view.
     fn pick(&mut self, id: &NodeId, pick: &GeometryPick<'_>, out: &mut PickOutcome, enabled: bool) -> NodeKind {
@@ -261,12 +273,11 @@ impl Panel {
         let text_pair = matches!(field.element, E::Control(K::TextPair { .. }));
         let mut b = Binding { panel: self, id: &id, enabled, help: field.help };
         let kind = match &mut field.element {
-            E::Section { label, children, .. }
-            | E::Reference { label, children, .. }
-            | E::Group { label, children, .. }
-            | E::Accessory(A::CountedSection { label, children, .. }) => {
+            E::Section { label, children, .. } | E::Accessory(A::CountedSection { label, children, .. }) => {
                 group(Some(label), children.iter_mut().filter_map(|f| self.field(&id, f, enabled)).collect())
             }
+            E::Reference { label, children, delete, .. } => self.removable(&id, label, children, delete.as_ref(), enabled),
+            E::Group { label, children, delete } => self.removable(&id, label, children, Some(delete), enabled),
             E::Accessory(A::Scroll { children, .. }) => group(None, children.iter_mut().filter_map(|f| self.field(&id, f, enabled)).collect()),
             E::Accessory(A::Managed { children, locked }) => {
                 group(None, children.iter_mut().filter_map(|f| self.field(&id, f, enabled && !*locked)).collect())
