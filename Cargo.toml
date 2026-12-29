@@ -80,7 +80,7 @@ solidcraft-image-orientation = { path = "crates/image-orientation" }
 solidcraft-icon-svg = { path = "crates/icon-svg" }
 # Without its defaults, `plugins` included: a crate that only runs commands (engine-cam,
 # engine-app, a headless program built on them) compiles no WebAssembly runtime (wasmtime,
-# cranelift, #34335). The crates that load plugins (ui-egui, mcp, the solidcraft and
+# cranelift, #34335). The crates that load plugins (ui-egui's own `plugins`, mcp, the solidcraft and
 # solidcraft-cli apps) ask for `plugins` on their own line.
 solidcraft-engine = { path = "crates/engine", default-features = false }
 solidcraft-engine-app = { path = "crates/engine-app", default-features = false }
