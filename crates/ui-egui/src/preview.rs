@@ -1668,14 +1668,15 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
     let watched = progress.clone();
-    let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
+    // The preview reads the files its window may read, and no others.
+    let spawned = std::thread::Builder::new().name("preview".into()).spawn(solidcraft_engine::io::vfs::ThreadContext::carried(move || {
         let outcome = scratch.stop_token().within(|| {
             solidcraft_engine::doc::progress::watch(watched, || {
                 compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref())
             })
         });
         let _ = tx.send(with_revision(outcome, revision));
-    });
+    }));
     match spawned {
         Ok(_) => {
             pv.running = Some((key, rx));

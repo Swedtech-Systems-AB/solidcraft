@@ -50,6 +50,27 @@ fn clearing_edited_extrude_offset_keeps_the_field_available_for_replacement() {
     }
 }
 
+/// An edit rebuilds one feature. A face picked beside the profile would be an extrude of its own:
+/// the edit is refused, and the feature is not rebuilt with a part of what was picked.
+#[test]
+fn an_edit_whose_picks_make_several_features_is_refused() {
+    let mut h = make(json!({}));
+    h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"corner":[40,0,0],"body_name":"Beside"})).unwrap();
+    h.frames(4);
+    let before = extent(&h);
+    open(&mut h);
+    let mut dialog = h.app.dialog.take().unwrap();
+    assert!(crate::dialogs::apply_commands(&h.app, &dialog).is_ok(), "as it was");
+    let face = solidcraft_engine::Sel::Face { body: "Beside".into(), index: 0, point: cad_values::Vec3::new(42.0, 2.0, 5.0) };
+    dialog.inputs[0].items.push(face);
+    let error = crate::dialogs::apply_commands(&h.app, &dialog).expect_err("two extrudes in an edit");
+    assert!(error.contains("edit changes one feature"), "{error}");
+    h.app.dialog = Some(dialog);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_some(), "the window stays open");
+    assert_eq!(extent(&h), before);
+}
+
 #[test]
 fn new_extrude_keeps_empty_offset_until_profile_plane_is_selected() {
     let mut h = make(json!({}));

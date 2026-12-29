@@ -1505,7 +1505,7 @@ fn start_applying(
     // copies can exhaust the default Windows stack during OK.
     #[cfg(target_os = "windows")]
     let worker = worker.stack_size(8 * 1024 * 1024);
-    let worker = worker.spawn(move || {
+    let worker = worker.spawn(solidcraft_engine::io::vfs::ThreadContext::carried(move || {
         let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
             let prepared = compute()?;
             if watching.is_cancelled() {
@@ -1518,7 +1518,7 @@ fn start_applying(
             Ok(prepared)
         });
         let _ = tx.send(result);
-    });
+    }));
     let ready = match worker {
         Err(error) => Some(Err(format!("could not start feature computation: {error}"))),
         Ok(_) => match rx.recv_timeout(wait) {
@@ -11959,8 +11959,13 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     if let Some((id, _)) = d.editing {
         // An edit rebuilds one feature: a selection that makes several commands (places on a face
         // added to a hole at sketch points) is refused, not applied by its first command alone.
-        if cmds.len() > 1 && matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. })) {
-            return Err("an edit changes one feature: pick the points of one sketch, or one place on a face".into());
+        if cmds.len() > 1 {
+            let why = if matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. })) {
+                "an edit changes one feature: pick the points of one sketch, or one place on a face"
+            } else {
+                "an edit changes one feature, and these picks make several: take out the ones that belong to another feature"
+            };
+            return Err(why.into());
         }
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
         if let Some(feature) = app.session.doc.feature(id) {

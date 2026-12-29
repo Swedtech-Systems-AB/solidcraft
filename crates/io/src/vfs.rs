@@ -1600,6 +1600,12 @@ impl ThreadContext {
         Self { scope: current_scope(), once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()), refusals: refusal_count() }
     }
 
+    /// `f` for another thread, to run there under this thread's rules.
+    pub fn carried<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let context = Self::current();
+        move || context.run(f)
+    }
+
     /// Run `f` under this captured context on the current thread.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
         counting_into(&self.refusals, || {

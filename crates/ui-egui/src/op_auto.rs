@@ -278,7 +278,7 @@ impl OpCheck {
         let watching = progress.clone();
         #[cfg(test)]
         let held = self.held.take();
-        let spawned = std::thread::Builder::new().name("operation check".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("operation check".into()).spawn(solidcraft_engine::io::vfs::ThreadContext::carried(move || {
             #[cfg(test)]
             if let Some(latch) = &held {
                 latch.wait();
@@ -288,7 +288,7 @@ impl OpCheck {
             }))
             .unwrap_or((None, None));
             let _ = tx.send(found);
-        });
+        }));
         match spawned {
             Ok(_) => {
                 self.running = Some((key, cmds, revision, rx));
