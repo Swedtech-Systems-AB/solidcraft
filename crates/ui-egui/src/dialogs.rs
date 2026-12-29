@@ -4274,6 +4274,11 @@ impl Dialog {
         self.sync_material(s);
     }
 
+    /// The edges and faces picked in Fillet or Chamfer, without what Tangent Chain adds to them.
+    pub fn picks_before_chains(&self) -> &[Sel] {
+        &self.picked_edges
+    }
+
     /// Rebuild a Fillet or Chamfer dialog's edge input from the edges that were picked when
     /// Tangent Chain is ticked or unticked.
     pub fn sync_fillet_chain(&mut self, s: &Session) {
