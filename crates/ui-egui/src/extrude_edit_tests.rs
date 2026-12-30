@@ -55,6 +55,8 @@ fn clearing_edited_extrude_offset_keeps_the_field_available_for_replacement() {
 #[test]
 fn a_window_goes_on_over_a_changed_design() {
     let mut h = make(json!({}));
+    // In millimetres a plain number stays plain: another unit shows that it is written out.
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
     h.app.run("sketch.edit", json!({"sketch":"Base"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[20,0],"p1":[30,10]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
@@ -67,7 +69,7 @@ fn a_window_goes_on_over_a_changed_design() {
     *distance = "7".into();
     dialog.write_out_units(&h.app.session.doc);
     let crate::dialogs::Kind::Extrude { distance, .. } = &dialog.kind else { panic!("extrude") };
-    assert_eq!(distance, "7 mm");
+    assert_eq!(distance, "7 in");
     dialog.follow_picks(|sel| (*sel == pick(1)).then(|| pick(0)));
     assert_eq!(dialog.inputs[0].items, [pick(0)]);
 }
