@@ -825,7 +825,7 @@ fn floors_beside_a_solid_box_face_one_way() {
         for requested in [false, true] {
             let gathered = gather(&picked).unwrap();
             let (made, closed) = if requested {
-                solidcore_ops::stitch::stitch_sheets_at_requested_tolerance(gathered, 1e-6)
+                stitch_facing(gathered, 1e-6, true, true, SheetSide::MostFaces)
             } else {
                 stitch_sheets(gathered, 1e-6)
             }

@@ -507,7 +507,17 @@ mod tests {
                 clearable: true,
                 expanded: Some(true),
                 chain: Some(true),
-                listed: Some(PickList { count: 2, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None, rows: None }),
+                listed: Some(PickList {
+                    count: 2,
+                    label: &label,
+                    detail: None,
+                    tone: None,
+                    missing: 0,
+                    lit: None,
+                    turn: None,
+                    flip: false,
+                    rows: None,
+                }),
                 colour: None,
             };
             adapter::show(&ctx, "tool", Some(1), host::ToolHeader { icon: "", title: "Test" }, host::ToolActions::confirm(true), || {
