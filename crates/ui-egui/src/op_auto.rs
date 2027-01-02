@@ -298,13 +298,14 @@ impl OpCheck {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn start(&mut self, key: u64, ahead: solidcraft_engine::Ahead, cmds: Vec<(String, Value)>, revision: u64, check: Check) {
+        use solidcraft_engine::io::vfs::ThreadContext;
         let (tx, rx) = std::sync::mpsc::channel();
         let job = cmds.clone();
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         #[cfg(test)]
         let held = self.held.take();
-        let spawned = solidcraft_engine::kernel::kernel_thread("operation check").spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("operation check").spawn(ThreadContext::carried(move || {
             #[cfg(test)]
             if let Some(latch) = &held {
                 latch.wait();
@@ -314,7 +315,7 @@ impl OpCheck {
             }))
             .unwrap_or_default();
             let _ = tx.send(found);
-        });
+        }));
         match spawned {
             Ok(_) => {
                 self.running = Some((key, cmds, revision, rx));

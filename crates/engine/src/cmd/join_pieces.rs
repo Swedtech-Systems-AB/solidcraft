@@ -36,8 +36,14 @@ impl crate::Ahead {
     ///
     /// Material that touches no body can't be fused to one: that is found from the material alone
     /// and a contact test, without waiting for the Join (a boolean that takes seconds on a large
-    /// body), which runs beside them and is stopped then.
+    /// body), which runs beside them and is stopped then. Setting the session's stop ends all
+    /// three.
     pub fn addition(self, cmds: &[(String, Value)], inside: bool) -> (Option<Addition>, Option<crate::Evaluated>) {
+        let stop = self.0.stop.clone();
+        stop.within(|| self.addition_until_stopped(cmds, inside))
+    }
+
+    fn addition_until_stopped(self, cmds: &[(String, Value)], inside: bool) -> (Option<Addition>, Option<crate::Evaluated>) {
         let s = self.0;
         let before = s.model.state();
         if cmds.is_empty() || cmds.len() > MAX_COMMANDS || before.bodies.is_empty() {

@@ -268,16 +268,6 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
-/// [`stitch`] for sheets a user sees each side of ([`adapter::surfaces::stitch_sheets`]).
-///
-/// # Errors
-/// Those of [`stitch`].
-pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
-    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
-    checks::stitch(bodies.len())?;
-    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets(bodies, tol))
-}
-
 /// [`stitch`], the faces numbered by the `rank` of the body each came from
 /// ([`adapter::surfaces::stitch_ranked`]).
 ///
@@ -300,37 +290,17 @@ pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_order(bodies, tol))
 }
 
-/// Sew for the explicit Sew command at its requested gap limit.
+/// Surface bodies sewn as [`stitch`] sews them, as a Stitch feature asks for it (`how`): the
+/// tolerance as the gap limit, the side an open sheet faces, sheets that run on into each other
+/// across a seam facing one way, and a result whose shells close staying a surface with nothing
+/// inside ([`adapter::surfaces::stitch_sheets`]).
 ///
 /// # Errors
 /// The kernel's refusal when the bodies cannot be sewn.
-pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+pub fn stitch_sheets(bodies: &[&Body], tol: f64, how: crate::SheetStitch) -> Result<Body> {
     let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;
-    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
-}
-
-/// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
-///
-/// # Errors
-/// The kernel's refusal when the bodies cannot be sewn.
-pub fn stitch_sheets_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
-    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
-    checks::stitch(bodies.len())?;
-    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets_at_requested_tolerance(bodies, tol))
-}
-
-/// Surface bodies sewn as [`stitch`] sews them (with `requested`, as
-/// [`stitch_at_requested_tolerance`]), a result whose shells close staying a surface with nothing
-/// inside ([`adapter::surfaces::stitch_as_surface`]). With `one_way`, sheets are joined at a seam as
-/// [`stitch_sheets`] does.
-///
-/// # Errors
-/// The kernel's refusal when the bodies cannot be sewn.
-pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool, one_way: bool) -> Result<Body> {
-    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
-    checks::stitch(bodies.len())?;
-    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_as_surface(bodies, tol, requested, one_way))
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets(bodies, tol, how))
 }
 
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
@@ -793,7 +763,8 @@ mod requested_tolerance_tests {
                 .collect();
             let refs: Vec<&Body> = faces.iter().collect();
             for tolerance in [1e-4, 1e-6, 1e-9] {
-                let sewn = stitch_at_requested_tolerance(&refs, tolerance).unwrap();
+                let how = crate::SheetStitch { requested: true, ..Default::default() };
+                let sewn = stitch_sheets(&refs, tolerance, how).unwrap();
                 let joins = gap < tolerance;
                 assert_eq!(!sewn.is_surface(), joins, "gap {gap}, tolerance {tolerance}");
                 assert_eq!(
@@ -820,7 +791,8 @@ mod requested_tolerance_tests {
             for (a, b) in [([0.0; 3], lower), (from, to)] {
                 faces.extend(unstitch(&crate::box_solid(at(a), at(b)).unwrap(), &[]).unwrap().0);
             }
-            let sewn = stitch_at_requested_tolerance(&faces.iter().collect::<Vec<_>>(), 0.0).unwrap();
+            let how = crate::SheetStitch { requested: true, ..Default::default() };
+            let sewn = stitch_sheets(&faces.iter().collect::<Vec<_>>(), 0.0, how).unwrap();
             let edge = crate::tangent_chain(&sewn, &[Vec3::new(lower[0] - 1.0, 0.0, lower[2])]).unwrap();
             let (rounded, _) = crate::fillet_removing(&sewn, &edge, radius, crate::FilletTurn::Mitre).unwrap();
             let volume = |b: &Body| crate::measure(b).unwrap().volume;

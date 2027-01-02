@@ -51,20 +51,20 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
             .backing_on_hover_text(pick.help);
         let chip_rect = chip.rect;
         strip(ui, chip_rect);
-        out.activate = chip.clicked();
+        out.activate |= chip.clicked();
         out.chip_hovered = chip.hovered();
         if pick.clearable {
             let square = egui::Vec2::splat(t.space_24);
             let rect = egui::Rect::from_center_size(egui::pos2(chip_rect.right() - square.x / 2.0, chip_rect.center().y), square);
             let clear = kit::icon_button_at(ui, rect, "close", "Clear the selection");
             crate::scenario::publish_handle(&format!("dialog:clear:{}", pick.label), clear.rect.center());
-            out.clear = cleared(&clear, &chip);
+            out.clear |= cleared(&clear, &chip);
             if let Some(open) = pick.expanded {
                 let at = rect.translate(egui::vec2(-square.x, 0.0));
                 let tip = if open { tr!("ui.picked_items_hide") } else { tr!("ui.picked_items_show") };
                 let toggle = kit::disclosure_button_at(ui, at, open, tip);
                 crate::scenario::publish_handle(&format!("dialog:list_toggle:{}", pick.label), toggle.rect.center());
-                out.toggle = toggle.clicked();
+                out.toggle |= toggle.clicked();
             }
             // A pointer click leaves neither button nor field the keyboard.
             out.by_keyboard = (out.activate || out.clear) && chip.has_focus();

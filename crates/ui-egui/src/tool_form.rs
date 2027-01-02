@@ -341,7 +341,7 @@ fn show(
                 None => button(ui),
             };
             visible_target(ui, &format!("dialog:action:{id}"), response.rect);
-            *clicked = response.clicked();
+            *clicked = response.clicked() || adapter::changed(ui.ctx(), id);
             *control_rect = Some(response.rect);
             false
         }
@@ -372,19 +372,23 @@ fn show(
         Element::Group { label, children, delete } => {
             let name = delete.target.strip_prefix("dialog:button:").and_then(|target| target.strip_suffix(":Delete")).unwrap_or(label);
             let response = kit::removable_heading(ui, label, name, delete.tooltip);
-            *delete.clicked = response.clicked();
+            *delete.clicked = response.clicked() || adapter::changed(ui.ctx(), delete.target);
             visible_target(ui, delete.target, response.rect);
             *control_rect = solidcraft_ui_registry::rect_of(&format!("dialog:heading:{label}"));
             render_fields(ui, children, scoped)
         }
-        Element::Reference { label, icon, attention, hovered, children, delete } => {
+        Element::Reference { label, icon, attention, hovered, children, mut delete } => {
             let delete_target = delete.as_ref().map(|action| action.target);
+            let pressed = delete_target.is_some_and(|target| adapter::changed(ui.ctx(), target));
             let enter = kit::card_section_with_trailing(
                 ui,
                 id,
                 label,
                 matches!(attention, ReferenceAttention::Fixed(true)),
-                (icon, delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
+                (
+                    icon,
+                    delete.as_mut().map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: &mut *action.clicked }),
+                ),
                 |over| {
                     if let Some(hovered) = hovered {
                         *hovered = over;
@@ -392,6 +396,9 @@ fn show(
                 },
                 |ui| render_fields(ui, children, scoped),
             );
+            if let Some(action) = &mut delete {
+                *action.clicked |= pressed;
+            }
             if let Some((scoped, target)) = scoped.zip(delete_target)
                 && let Some(rect) = solidcraft_ui_registry::rect_of(target)
             {
@@ -479,5 +486,101 @@ mod tests {
         adapter::show(&ctx, "tool", Some(1), host::ToolHeader { icon: "", title: "Test" }, host::ToolActions::confirm(true), || {});
         assert_eq!(removed.get(), Some(&adapter::Status::Stale));
         assert_eq!(length, 10.);
+    }
+
+    #[test]
+    fn a_button_and_a_pick_box_take_a_remote_press() {
+        use crate::ui_intent::{Act, Intent, NodeId, NodeKind, Phase};
+        use solidcraft_ui_intent::form::{GeometryPick, PickList, PickOutcome};
+        let ctx = egui::Context::default();
+        let label = |row: usize| format!("Edge {row}");
+        let draw = |enabled: bool| {
+            let mut out = PickOutcome::default();
+            let mut clicked = false;
+            let pick = GeometryPick {
+                label: "Edges",
+                prompt: "2 selected",
+                help: "",
+                active: false,
+                filled: true,
+                available: true,
+                clearable: true,
+                expanded: Some(true),
+                chain: Some(true),
+                listed: Some(PickList { count: 2, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None, rows: None }),
+                colour: None,
+            };
+            adapter::show(&ctx, "tool", Some(1), host::ToolHeader { icon: "", title: "Test" }, host::ToolActions::confirm(true), || {
+                adapter::field(&ctx, &mut Field::accessory("edges", Accessory::GeometryPick(&pick, &mut out)), enabled);
+                adapter::field(&ctx, &mut Field::action("swap", "Swap", true, &mut clicked), enabled);
+                clicked = adapter::changed(&ctx, "swap");
+            });
+            (out, clicked)
+        };
+        draw(true);
+        let instance = adapter::descriptions(&ctx, |_| true).remove(0).instance;
+        let post = |node: &str, act: Act| {
+            let intent = Intent { instance: instance.clone(), node: NodeId::new(node).unwrap(), act, phase: Phase::Commit };
+            adapter::enqueue_if(&ctx, intent, |_| true)
+        };
+        let NodeKind::Group { children, .. } = adapter::descriptions(&ctx, |_| true).remove(0).root.kind else { panic!() };
+        let NodeKind::Group { children: rows, .. } = &children[0].kind else { panic!("a pick box is a group of its buttons") };
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["tool/edges/select", "tool/edges/clear", "tool/edges/list", "tool/edges/item-0", "tool/edges/item-1", "tool/edges/chain"]);
+        assert!(matches!(children[1].kind, NodeKind::Action(_)));
+
+        let receipt = post("tool/swap", Act::Activate);
+        assert!(draw(true).1);
+        assert_eq!(receipt.get(), Some(&adapter::Status::Handled));
+        assert!(!draw(true).1, "one press is one click");
+
+        post("tool/edges/select", Act::Activate);
+        assert!(draw(true).0.activate);
+        post("tool/edges/clear", Act::Activate);
+        assert!(draw(true).0.clear);
+        post("tool/edges/item-1", Act::Activate);
+        assert_eq!(draw(true).0.removed, Some(1));
+        post("tool/edges/chain", Act::Set(ValueData::Bool(false)));
+        assert_eq!(draw(true).0.chain, Some(false));
+
+        let off = post("tool/swap", Act::Activate);
+        assert!(!draw(false).1);
+        assert_eq!(off.get(), Some(&adapter::Status::Invalid));
+        let wrong = post("tool/swap", Act::Set(ValueData::Bool(true)));
+        assert!(!draw(true).1);
+        assert_eq!(wrong.get(), Some(&adapter::Status::Invalid));
+    }
+
+    #[test]
+    fn a_group_and_a_card_are_deleted_by_a_remote_press() {
+        use crate::ui_intent::{Act, Intent, NodeId, Phase};
+        use solidcraft_ui_intent::form::CardDelete;
+        let ctx = crate::fonts::test_context();
+        let draw = || {
+            let mut deleted = (false, false);
+            // A press lays the form out twice: the second pass shows what the first one did.
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let (mut group, mut card) = (false, false);
+                let ctx = ui.ctx().clone();
+                adapter::show(&ctx, "tool", Some(1), host::ToolHeader { icon: "", title: "Test" }, host::ToolActions::confirm(true), || {
+                    let delete = CardDelete { tooltip: "Remove this point", target: "dialog:button:point:Delete", clicked: &mut group };
+                    render(ui, [Field::removable_group("point", "Mid Radius", Vec::new(), delete)]);
+                    let delete = CardDelete { tooltip: "Remove the curve", target: "curve:delete", clicked: &mut card };
+                    render(ui, [Field::reference("curve", "Curve", Vec::new()).with_card_delete(delete)]);
+                });
+                deleted = (deleted.0 || group, deleted.1 || card);
+            });
+            output.textures_delta.clear();
+            deleted
+        };
+        assert_eq!(draw(), (false, false));
+        let instance = adapter::descriptions(&ctx, |_| true).remove(0).instance;
+        for (node, deleted) in [("tool/point/delete", (true, false)), ("tool/curve/delete", (false, true))] {
+            let intent = Intent { instance: instance.clone(), node: NodeId::new(node).unwrap(), act: Act::Activate, phase: Phase::Commit };
+            let receipt = adapter::enqueue_if(&ctx, intent, |_| true);
+            assert_eq!(draw(), deleted, "{node}");
+            assert_eq!(receipt.get(), Some(&adapter::Status::Handled));
+            assert_eq!(draw(), (false, false), "one press is one click");
+        }
     }
 }

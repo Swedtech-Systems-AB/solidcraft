@@ -156,7 +156,7 @@ pub(crate) fn scrub_expression(ctx: &egui::Context, key: &str, before: Option<Ph
     *source = restored.unwrap_or(replacement);
 }
 
-/// A tracked widget reports the remote edit alongside its normal response.
+/// A tracked widget reports the remote edit alongside its normal response, a button its press.
 pub(super) fn changed(ctx: &egui::Context, id: &str) -> bool {
     active(ctx, |p| p.signal.take_if(|key| key == id).is_some())
 }
@@ -283,7 +283,7 @@ pub(crate) fn show<R>(
             if let Some(label) = label
                 && let Ok(id) = p.tree.root.id.child(&format!("footer:{name}"))
             {
-                p.push(id, fields::action(label));
+                p.push(id, fields::deferred(label));
             }
         }
         // A missing binding must not discard subsequent edits to surviving rows.

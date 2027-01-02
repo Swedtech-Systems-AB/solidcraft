@@ -15,6 +15,8 @@ pub enum ActionRef {
 pub enum UiAction {
     /// Toggle the checked state of the addressed control.
     Toggle,
+    /// Press the addressed button: its form does what it is for.
+    Press,
     /// Apply the addressed preset to module-owned UI state.
     ApplyPreset,
     ViewNavigation(NavigationAction),

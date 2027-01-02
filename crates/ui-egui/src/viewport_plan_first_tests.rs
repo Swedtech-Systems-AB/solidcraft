@@ -96,6 +96,24 @@ fn outside_normal_quality_body_bounds_uses_outline_and_scene_plans_once() {
     assert!(!boxes_after[0].1.is_empty());
 }
 
+/// A window in a program that is not this app takes its look from its preferences and leaves
+/// everything that is the program's or the session's.
+#[test]
+fn a_window_in_another_program_sets_only_itself() {
+    let mut h = harness(true);
+    let mut app = Box::new(crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default()));
+    app.preferences.display_quality = "fine".into();
+    app.preferences.single_surface_analysis = !app.session.single_surface_analysis();
+    let single = app.session.single_surface_analysis();
+    app.apply_window_preferences(&h.ctx);
+    assert_eq!(crate::prefs::drawn_quality(&app), DisplayQuality::Fine, "its own views");
+    assert_eq!(app.session.single_surface_analysis(), single, "the session is as it was handed over");
+    assert!(!crate::prefs::reached_the_program(&app), "neither the kernel nor the profiler was looked at");
+    // The app's own window sets all of it.
+    crate::prefs::apply(&mut h.app, &h.ctx);
+    assert!(crate::prefs::reached_the_program(&h.app));
+}
+
 /// Hidden cold bodies must not be tessellated synchronously by `body_bounds` (#33128).
 #[test]
 fn hidden_cold_body_is_not_meshed_by_body_bounds() {

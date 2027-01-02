@@ -6,6 +6,8 @@
 //! the window's thread: the worker ticks it at its rate while its face is drawn, and the view shows
 //! the last frame it finished. While the screen has the keys, every key goes to it; Escape takes
 //! them back and pauses it, and so does a click on empty space.
+// Without the plugin runtime no screen starts, and what only the worker uses is left over.
+#![cfg_attr(not(feature = "plugins"), allow(dead_code))]
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -250,7 +252,7 @@ fn play(app: &mut SolveApp, ctx: &egui::Context, plugin: &crate::plugins::Plugin
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn start(
     app: &mut SolveApp,
     ctx: &egui::Context,
@@ -312,14 +314,14 @@ fn start(
     Ok(())
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn start(_: &mut SolveApp, _: &egui::Context, _: &crate::plugins::Plugin, _: &ScreenSpec, _: Option<std::path::PathBuf>) -> Result<(), String> {
     Err(solidcraft_ui_text::format("ui.screen_desktop_only", &[]))
 }
 
 /// The worker: start the plugin, then tick it at `rate` while it is shown and not paused. Time it
 /// spends paused or hidden doesn't count. It ends when the window drops its [`Run`].
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn run_worker(
     package: solidcraft_engine::plugin::Package,
     file: Option<std::path::PathBuf>,

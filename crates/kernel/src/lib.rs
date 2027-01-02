@@ -305,8 +305,8 @@ pub use solidcraft_kernel_api::op_values::{
     LoopHeal, LooseFaces, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MatchSeam,
     MeetingEdge, MorphMapMode, MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PastHeights, PatchReport, PatchSpec,
     PrismSection, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RuledNote, RunArc, SeamHeal,
-    SectionNearest, SewnGap, SidePart, SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE,
-    Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
+    SectionNearest, SewnGap, SheetStitch, SidePart, SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind,
+    TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
 /// Which side of a curve an offset on a face goes to.
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
@@ -557,13 +557,10 @@ mod surface_ops;
 pub use surface_ops::{
     as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, extension_crossings,
     fill_closed_shells, morph_surface, patch_edges, patch_edges_across, patch_edges_on_face, patch_edges_report, patch_loops_across, remove_faces,
-    reverse_faces, stitch, stitch_at_requested_tolerance, stitch_order, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, unstitch,
-    unstitch_edges,
+    reverse_faces, stitch, stitch_order, stitch_ranked, stitch_sheets, unstitch, unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
-#[cfg(feature = "solidcore")]
-pub use surface_ops::stitch_as_surface;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;

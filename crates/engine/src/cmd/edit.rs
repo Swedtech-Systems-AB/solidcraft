@@ -7280,8 +7280,10 @@ fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
-    let cid = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;
-    let spec = super::find_command(cid).ok_or_else(|| bad(cmd, format!("no command `{cid}`")))?;
+    let asked = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;
+    let spec = super::find_command(asked).ok_or_else(|| bad(cmd, format!("no command `{asked}`")))?;
+    // By its registered name, however it was written: what an edit keeps of the feature goes by it.
+    let cid = spec.id;
     // Only modeling constructors may run here. In particular, a scratch session does not
     // isolate filesystem writes performed by export commands.
     let constructor = super::features::COMMANDS
@@ -7402,6 +7404,15 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(true));
+    }
+    // Nor `faced`: a Stitch saved before it keeps the side its sheet faces, null being as good as
+    // nothing said.
+    if let FeatureKind::Stitch { faced, .. } = &old.kind
+        && cid == "surface.stitch"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters.get("faced").is_none_or(Value::is_null)
+    {
+        parameters.insert("faced".into(), json!(faced));
     }
     // A stored length is sent through the command again, which reads a bare number in the
     // design's units; a stored bare number is millimetres, so say so.

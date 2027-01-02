@@ -609,6 +609,25 @@ pub fn written_by_solidworks(import: &solidcraft_kernel::StepImport) -> bool {
         && [&import.system, &import.preprocessor, &import.description].iter().any(|h| h.to_ascii_lowercase().contains("solidworks"))
 }
 
+/// Whether automatic naming keeps the names SolidWorks made up: see [`keep_solidworks_feature_names`].
+static KEEP_SOLIDWORKS_FEATURE_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Have automatic naming ([`StepNames::Auto`]) keep a name SolidWorks made up from a body's last
+/// feature (`Chamfer8`), as it did before #8196, in every import of this program from now on; off
+/// unless a program turns it on, when it starts.
+///
+/// For a program that keeps an import as a step and runs that step again to open a design, instead
+/// of a feature with its bodies' names in it. Its later steps name the bodies as the import named
+/// them when they were made, so an import that names them otherwise loses what was made on them.
+pub fn keep_solidworks_feature_names(keep: bool) {
+    KEEP_SOLIDWORKS_FEATURE_NAMES.store(keep, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether automatic naming passes over the names SolidWorks made up for the bodies of `import`.
+fn solidworks_names_give_way(import: &solidcraft_kernel::StepImport) -> bool {
+    !KEEP_SOLIDWORKS_FEATURE_NAMES.load(std::sync::atomic::Ordering::Relaxed) && written_by_solidworks(import)
+}
+
 /// The features SolidWorks names a body after when its user gave it no name: in small letters,
 /// without the hyphens and spaces some of them are written with.
 const SOLIDWORKS_FEATURES: &[&str] = &[
@@ -1018,7 +1037,7 @@ pub(crate) fn restated_import_feature(
         .unwrap_or_else(|| "Import".into());
     let freecad = is_native_cad_path(file) && detects_freecad(bytes);
     // Automatic names never keep a translator's: with no named product, the file's name.
-    let solidworks = written_by_solidworks(&imp);
+    let solidworks = solidworks_names_give_way(&imp);
     let body_names: Vec<String> = imp
         .bodies
         .iter()
@@ -1121,7 +1140,7 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let solidworks = written_by_solidworks(&imp);
+    let solidworks = solidworks_names_give_way(&imp);
     let named = |b| if freecad { freecad_body_name(b, names) } else { body_name(b, names, solidworks) };
     let body_names: Vec<String> = imp.bodies.iter().map(named).collect();
     let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
@@ -6990,10 +7009,46 @@ ENDSEC;END-ISO",
         assert_eq!(StepNames::parse("label"), None);
     }
 
+    /// Held by the tests that import with SolidWorks names: the switch of
+    /// [`keep_solidworks_feature_names`] is the whole program's, and tests run side by side.
+    static SOLIDWORKS_NAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A program that runs its imports again keeps the names it had: each body of a SolidWorks file
+    /// is named as before #8196, also where one file has a placeholder, a feature's name and a
+    /// name somebody chose. Without the switch the feature's name gives way, and only that.
+    #[test]
+    fn a_program_can_keep_the_feature_names_of_a_solidworks_file() {
+        use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+        let _alone = SOLIDWORKS_NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let block = box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
+        let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+        let product =
+            |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+        let part = |name: &str, label: &str| product(name, vec![ExportBody { name: label.into(), body: &block, color: None }], Vec::new());
+        let children = vec![(1, at(0.0), "Tray-1".into()), (2, at(10.0), "End cap-1".into()), (3, at(20.0), "Cover-1".into())];
+        let products = vec![product("Frame", Vec::new(), children), part("Tray", "Shell1"), part("End cap", "Chamfer8"), part("Cover", "Lid plate")];
+        let text = step_export_products(&products, 0, &StepHeader::default()).unwrap().replace("'SolidCraft'", "'SolidWorks 2021'");
+        let read = |choice| step_import_feature_named(text.as_bytes(), "frame.step", choice).unwrap();
+
+        let off = read(StepNames::Auto);
+        keep_solidworks_feature_names(true);
+        let on = read(StepNames::Auto);
+        let solid = read(StepNames::Solid).body_names;
+        keep_solidworks_feature_names(false);
+
+        assert_eq!(off.body_names, ["Tray", "End cap", "Lid plate"]);
+        assert_eq!(on.body_names, ["Tray", "Chamfer8", "Lid plate"]);
+        assert_eq!(names_with_solidworks_features(&off.import, false), Some(on.body_names));
+        assert_eq!(solid, ["Shell1", "Chamfer8", "Lid plate"], "a choice of names is as it was");
+        assert!(written_by_solidworks(&on.import), "the program that wrote the file is still known");
+        assert_eq!(read(StepNames::Auto).body_names, off.body_names);
+    }
+
     /// The frame as SolidWorks would write it: automatic names pass over the last feature's name,
     /// whichever part of the header names the program, and keep a name somebody chose.
     #[test]
     fn a_solidworks_files_feature_names_give_way_to_the_parts() {
+        let _alone = SOLIDWORKS_NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let ours = frame_step();
         let text = ours.replace("'SolidCraft'", "'SolidWorks 2021'");
         assert_ne!(ours, text, "the header names the program");

@@ -1156,6 +1156,8 @@ pub struct Dialog {
     pub(crate) confirm: bool,
     /// That OK is the window's Apply ([`confirm_again`]): the window stays open for the next feature.
     confirm_again: bool,
+    /// [`ask_about_missing_picks`] asked, not OK: dropping the missing picks applies nothing.
+    asked_ahead: bool,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
     /// The form starts at its top in the next frame, not where the last window's was scrolled to.
@@ -1433,12 +1435,7 @@ impl DialogComputation {
         let prepared = match (self.ready, self.editing) {
             (Some(ready), _) => Ok(ready),
             (None, Some(state)) => {
-                let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
-                for (_, params) in self.cmds.iter_mut().filter(|(command, params)| command == "timeline.redefine" && revolves(params)) {
-                    // As OK builds it: with a parameter changed while the window was open.
-                    let whole = self.session.with_changed_parameters(&state.source, state.original.scratch()).map_err(|e| e.to_string())?;
-                    carry_revolve_axis(&self.session, &whole, params);
-                }
+                for_the_whole_design(&self.session, &state, &mut self.cmds)?;
                 self.session.compute_editor_commands(&self.cmds, &state.source, state.original)
             }
             (None, None) => self.session.compute_commands(&self.cmds, self.marker),
@@ -1449,6 +1446,42 @@ impl DialogComputation {
         }
         Ok(prepared)
     }
+}
+
+/// Turn the commands of an edit, made from the design as the window shows it (rolled back to the
+/// edited feature), into those for the whole design, which OK changes.
+fn for_the_whole_design(shown: &Session, editing: &EditingState, cmds: &mut [(String, Value)]) -> Result<(), String> {
+    let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
+    for (_, params) in cmds.iter_mut().filter(|(command, params)| command == "timeline.redefine" && revolves(params)) {
+        // As OK builds it: with a parameter changed while the window was open.
+        let whole = shown.with_changed_parameters(&editing.source, editing.original.scratch()).map_err(|e| e.to_string())?;
+        carry_revolve_axis(shown, &whole, params);
+    }
+    Ok(())
+}
+
+/// What the OK button of `d` runs on the whole design, for a program with an OK of its own that
+/// runs or keeps the commands itself: [`apply_commands`], and all that OK does between them and
+/// the design. Empty when OK would only close the window (a Move that moves nothing).
+///
+/// # Errors
+/// Why OK applies nothing now: an input is missing, saved picks no longer exist, or the window is
+/// still choosing its operation.
+pub fn commands_ok_runs(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    if let Some(why) = missing_refusal(d) {
+        return Err(why.into());
+    }
+    if d.op_auto.pending {
+        return Err("the operation is still being chosen".into());
+    }
+    let mut cmds = apply_commands(app, d)?;
+    if d.editing.is_some()
+        && d.previews()
+        && let Some(state) = &app.editing_state
+    {
+        for_the_whole_design(&app.session, state, &mut cmds)?;
+    }
+    Ok(cmds)
 }
 
 fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCommands, d: &Dialog) -> Result<(), String> {
@@ -1651,7 +1684,7 @@ pub(crate) fn start_applying(
     let (tx, rx) = std::sync::mpsc::channel();
     // Editor replay and display warm-up share this worker. They outgrow the 2 MiB a thread gets by
     // default: a rectangular pattern with cut copies did on Windows, an edited web on Linux.
-    let worker = solidcraft_engine::kernel::kernel_thread("apply").spawn(move || {
+    let worker = solidcraft_engine::kernel::kernel_thread("apply").spawn(solidcraft_engine::io::vfs::ThreadContext::carried(move || {
         let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
             let prepared = compute()?;
             if watching.is_cancelled() {
@@ -1664,7 +1697,7 @@ pub(crate) fn start_applying(
             Ok(prepared)
         });
         let _ = tx.send(result);
-    });
+    }));
     let ready = match worker {
         Err(error) => Some(Err(format!("could not start feature computation: {error}"))),
         Ok(_) => match rx.recv_timeout(wait) {
@@ -1790,6 +1823,7 @@ impl Dialog {
             pick_refused: None,
             confirm: false,
             confirm_again: false,
+            asked_ahead: false,
             collapsed: false,
             reset_scroll: true,
             preview_enabled: true,
@@ -4671,6 +4705,44 @@ impl Dialog {
         }
         self.sync_thread(s);
         self.sync_material(s);
+    }
+
+    /// Write the unit after every length typed without one, as `doc` reads it now: `10` in a design
+    /// in inches is `10 in`. For OK, and for a program that shows the window on, over a design
+    /// whose unit changed meanwhile: what was typed keeps the size it had.
+    pub fn write_out_units(&mut self, doc: &solidcraft_engine::doc::Document) {
+        for value in crate::length_input::fields(doc, &mut self.kind) {
+            *value = crate::length_input::expression(doc, value, ValueKind::Length);
+        }
+        crate::length_input::extra(&mut self.extra, |e| crate::length_input::expression(doc, e, ValueKind::Length));
+    }
+
+    /// Give every pick the place it has in another state of the design: a face or edge is its
+    /// number in its body, which a change before it shifts. `now` says where a pick is, or `None`
+    /// when it is gone; then the window holds it no longer, and whoever asks tells the person.
+    pub fn follow_picks(&mut self, mut now: impl FnMut(&Sel) -> Option<Sel>) {
+        let mut follow = |items: &mut Vec<Sel>| *items = items.iter().filter_map(&mut now).collect();
+        follow(&mut self.picked_edges);
+        for input in &mut self.inputs {
+            follow(&mut input.items);
+            follow(&mut input.chain_written);
+            let mut seeds = Vec::new();
+            for (pick, chain) in input.chain_seeds.drain(..) {
+                let mut pick = vec![pick];
+                follow(&mut pick);
+                let chain = chain.map(|mut chain| {
+                    follow(&mut chain);
+                    chain
+                });
+                seeds.extend(pick.into_iter().map(|pick| (pick, chain.clone())));
+            }
+            input.chain_seeds = seeds;
+        }
+    }
+
+    /// The edges and faces picked in Fillet or Chamfer, without what Tangent Chain adds to them.
+    pub fn picks_before_chains(&self) -> &[Sel] {
+        &self.picked_edges
     }
 
     /// Rebuild a Fillet or Chamfer dialog's edge input from the edges that were picked when
@@ -8216,6 +8288,20 @@ fn missing_refusal(d: &Dialog) -> Option<&'static str> {
     (d.missing_rows(0) > 0).then_some(if matches!(d.kind, Kind::Fillet { .. }) { MISSING_EDGES } else { MISSING_BODIES })
 }
 
+/// Say what OK would ask first, before anybody presses it: saved picks that no longer exist, with
+/// the button that drops them. For a program that shows the form ([`SolveApp::tool_form`]) with an
+/// OK of its own; the button then only drops them. Returns whether the dialog says something new.
+pub fn ask_about_missing_picks(app: &mut SolveApp) -> bool {
+    let Some(mut d) = app.dialog.take() else { return false };
+    let why = missing_refusal(&d).filter(|_| d.error.is_none());
+    if let Some(why) = why {
+        d.refuse(app, why.to_string());
+        d.asked_ahead = true;
+    }
+    app.dialog = Some(d);
+    why.is_some()
+}
+
 /// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
 fn missing_edge_label(s: &Session, p: Vec3) -> String {
     let at = [p.x, p.y, p.z].map(|v| crate::length_input::shown(&s.doc, v)).join(", ");
@@ -8491,7 +8577,7 @@ pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dial
                 d.missing_bodies.clear();
                 d.error = None;
                 d.refused = None;
-                d.confirm = true;
+                d.confirm = !std::mem::take(&mut d.asked_ahead);
                 ctx.request_repaint();
             }
         } else if error == crate::hole_place::HELD_OFF_ITS_LINE {
@@ -10645,6 +10731,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let nothing_to_run = crate::dialogs_move::nothing_to_run(app, &d);
         // Saved picks that no longer exist are not dropped unasked (#26245, #37850).
         let missing = missing_refusal(&d);
+        d.asked_ahead = false;
         // Edit Text applies its own way: its live changes and OK are one undo step.
         let run = match &mut d.kind {
             _ if missing.is_some() => missing.map(|why| Err(why.to_string())),
@@ -13420,10 +13507,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 
 /// `d` with its bare lengths read in the design's unit, as every command made from it takes them.
 fn with_lengths_in_unit(app: &SolveApp, mut d: Dialog) -> Dialog {
-    for value in crate::length_input::fields(&app.session.doc, &mut d.kind) {
-        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
-    }
-    crate::length_input::extra(&mut d.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    d.write_out_units(&app.session.doc);
     d
 }
 
@@ -13487,8 +13571,13 @@ fn commands_without_parameter(app: &SolveApp, d: &Dialog, preview: bool) -> Resu
     if let Some((id, _)) = d.editing {
         // An edit rebuilds one feature: a selection that makes several commands (places on a face
         // added to a hole at sketch points) is refused, not applied by its first command alone.
-        if cmds.len() > 1 && matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. })) {
-            return Err("an edit changes one feature: pick the points of one sketch, or one place on a face".into());
+        if cmds.len() > 1 {
+            let why = if matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. })) {
+                "an edit changes one feature: pick the points of one sketch, or one place on a face"
+            } else {
+                "an edit changes one feature, and these picks make several: take out the ones that belong to another feature"
+            };
+            return Err(why.into());
         }
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
         if let Some(feature) = app.session.doc.feature(id) {

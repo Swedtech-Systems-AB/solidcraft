@@ -2,7 +2,10 @@
 //! the advertised type and the only conversion allowed on the way back.
 use super::*;
 use crate::tool_form::{Accessory as A, Content as C, Control as K, Element as E, Numeric as N};
-use crate::ui_intent::{Availability, Cardinality, ChoiceOption, CommitPolicy, TextRole, ValueData as Data, ValueNode, ValueType as Ty};
+use crate::ui_intent::{
+    Action, ActionRef, Availability, Cardinality, ChoiceOption, CommitPolicy, TextRole, UiAction, ValueData as Data, ValueNode, ValueType as Ty,
+};
+use solidcraft_ui_intent::form::{CardDelete, GeometryPick, PickOutcome};
 use std::ops::RangeInclusive;
 
 pub(super) fn text(s: &str) -> Text {
@@ -11,8 +14,26 @@ pub(super) fn text(s: &str) -> Text {
 pub(super) fn deferred(label: &str) -> NodeKind {
     NodeKind::Deferred { key: label.to_owned(), placeholder: Some(text(label)) }
 }
-pub(super) fn action(label: &str) -> NodeKind {
-    deferred(label)
+/// The most picked items a description lists; the box's prompt says how many there are.
+const MAX_LISTED: usize = 100;
+
+fn availability(enabled: bool, why: &str) -> Availability {
+    if enabled { Availability::Enabled } else { Availability::Disabled(text(why)) }
+}
+
+fn action(label: &str, enabled: bool, pressed: bool, help: Option<&str>) -> NodeKind {
+    let help = help.filter(|help| !help.is_empty());
+    NodeKind::Action(Action {
+        label: text(label),
+        icon: None,
+        action: ActionRef::Ui(UiAction::Press),
+        availability: availability(enabled, help.unwrap_or(label)),
+        checked: None,
+        pressed,
+        busy: false,
+        help: help.map(text),
+        shortcut: None,
+    })
 }
 
 pub(super) fn child(parent: &NodeId, key: &str) -> Option<NodeId> {
@@ -86,7 +107,7 @@ impl Binding<'_> {
                 let _ = edit.receipt.set(Status::Invalid);
             }
         }
-        let availability = if self.enabled { Availability::Enabled } else { Availability::Disabled(text(self.help.unwrap_or(label))) };
+        let availability = availability(self.enabled, self.help.unwrap_or(label));
         NodeKind::Value(ValueNode { label: Some(text(label)), ty, value, revision, availability, commit, help: self.help.map(text) })
     }
 
@@ -179,6 +200,77 @@ fn group(label: Option<&str>, children: Vec<Node>) -> NodeKind {
 }
 
 impl Panel {
+    /// Whether the next edit waiting presses `id`. One press is taken a pass, as one terminal edit is.
+    fn pressed(&mut self, id: &NodeId, enabled: bool) -> bool {
+        if self.phase.is_some() || self.pending.front().is_none_or(|edit| edit.intent.node != *id) {
+            return false;
+        }
+        let Some(Edit { intent, receipt }) = self.pending.pop_front() else { return false };
+        let pressed = enabled && intent.act == Act::Activate && intent.phase == Phase::Commit;
+        if pressed {
+            self.phase = Some(Phase::Commit);
+        }
+        let _ = receipt.set(if pressed { Status::Handled } else { Status::Invalid });
+        pressed
+    }
+
+    /// A button. The widget reports the press as it is drawn ([`changed`]).
+    fn button(&mut self, id: &NodeId, key: &str, label: &str, enabled: bool, help: Option<&str>) -> NodeKind {
+        if self.pressed(id, enabled) {
+            self.signal = Some(key.to_owned());
+        }
+        action(label, enabled, false, help)
+    }
+
+    /// A card or a group: its fields, then its delete button.
+    fn removable(&mut self, id: &NodeId, label: &str, children: &mut [Field<'_>], delete: Option<&CardDelete<'_>>, enabled: bool) -> NodeKind {
+        let mut nodes: Vec<_> = children.iter_mut().filter_map(|f| self.field(id, f, enabled)).collect();
+        if let Some(delete) = delete
+            && let Some(id) = child(id, "delete")
+        {
+            let kind = self.button(&id, delete.target, delete.tooltip, enabled, None);
+            nodes.push(Node { id, kind, hints: Default::default() });
+        }
+        group(Some(label), nodes)
+    }
+
+    /// A pick box: what a click on it, on its clear and list buttons, on its Tangent Chain and on
+    /// each item listed does. The picks themselves are made in the view.
+    fn pick(&mut self, id: &NodeId, pick: &GeometryPick<'_>, out: &mut PickOutcome, enabled: bool) -> NodeKind {
+        let enabled = enabled && pick.available;
+        let mut children = Vec::new();
+        let mut press = |panel: &mut Self, key: &str, label: &str, on: bool, help: Option<&str>| {
+            let Some(id) = child(id, key) else { return false };
+            let pressed = panel.pressed(&id, enabled);
+            children.push(Node { id, kind: action(label, enabled, on, help), hints: Default::default() });
+            pressed
+        };
+        out.activate |= press(self, "select", pick.prompt, pick.active, Some(pick.help));
+        if pick.clearable {
+            out.clear |= press(self, "clear", "Clear the selection", false, None);
+            if let Some(open) = pick.expanded {
+                out.toggle |= press(self, "list", if open { "Hide the picked items" } else { "Show the picked items" }, open, None);
+            }
+        }
+        for row in 0..pick.listed.as_ref().map_or(0, |list| list.count.min(MAX_LISTED)) {
+            let Some(list) = &pick.listed else { break };
+            if press(self, &format!("item-{row}"), &(list.label)(row), false, Some("Remove")) {
+                out.removed = Some(row);
+            }
+        }
+        if let Some(before) = pick.chain
+            && let Some(id) = child(id, "chain")
+        {
+            let mut on = before;
+            let kind = Binding { panel: self, id: &id, enabled, help: None }.toggle("Tangent Chain", &mut on);
+            if on != before {
+                out.chain = Some(on);
+            }
+            children.push(Node { id, kind, hints: Default::default() });
+        }
+        group(Some(pick.label), children)
+    }
+
     pub(super) fn field(&mut self, parent: &NodeId, field: &mut Field<'_>, enabled: bool) -> Option<Node> {
         let id = child(parent, field.id)?;
         let enabled = enabled && field.enabled;
@@ -186,12 +278,11 @@ impl Panel {
         let text_pair = matches!(field.element, E::Control(K::TextPair { .. }));
         let mut b = Binding { panel: self, id: &id, enabled, help: field.help };
         let kind = match &mut field.element {
-            E::Section { label, children, .. }
-            | E::Reference { label, children, .. }
-            | E::Group { label, children, .. }
-            | E::Accessory(A::CountedSection { label, children, .. }) => {
+            E::Section { label, children, .. } | E::Accessory(A::CountedSection { label, children, .. }) => {
                 group(Some(label), children.iter_mut().filter_map(|f| self.field(&id, f, enabled)).collect())
             }
+            E::Reference { label, children, delete, .. } => self.removable(&id, label, children, delete.as_ref(), enabled),
+            E::Group { label, children, delete } => self.removable(&id, label, children, Some(delete), enabled),
             E::Accessory(A::Scroll { children, .. }) => group(None, children.iter_mut().filter_map(|f| self.field(&id, f, enabled)).collect()),
             E::Accessory(A::Managed { children, locked }) => {
                 group(None, children.iter_mut().filter_map(|f| self.field(&id, f, enabled && !*locked)).collect())
@@ -303,10 +394,14 @@ impl Panel {
                 None,
                 buttons
                     .iter()
-                    .filter_map(|(target, label, _, _)| Some(Node { id: child(&id, target)?, kind: action(label), hints: Default::default() }))
+                    .filter_map(|(target, label, on, _)| {
+                        let id = child(&id, target)?;
+                        let kind = self.button(&id, target, label, enabled && *on, None);
+                        Some(Node { id, kind, hints: Default::default() })
+                    })
                     .collect(),
             ),
-            E::Action { label, .. } => action(label),
+            E::Action { label, enabled: on, .. } => self.button(&id, field.id, label, enabled && *on, field.help),
             E::Hint(s)
             | E::Status(s, _)
             | E::Accessory(A::Notice { message: s, .. } | A::InactiveGroup(s))
@@ -322,7 +417,7 @@ impl Panel {
                 | A::Catalog { label, current: s, .. },
             )
             | E::Control(K::Pick { label, text: s, .. }) => NodeKind::Readout { label: text(label), value: Text::User((*s).to_owned()) },
-            E::Accessory(A::GeometryPick(p, ..)) => deferred(p.label),
+            E::Accessory(A::GeometryPick(pick, out)) => self.pick(&id, pick, out, enabled),
             E::Accessory(
                 A::ImageChoice { label, .. }
                 | A::FilteredChoice { label, .. }

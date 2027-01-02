@@ -50,6 +50,51 @@ fn clearing_edited_extrude_offset_keeps_the_field_available_for_replacement() {
     }
 }
 
+/// A length typed without a unit keeps its size when the design's unit changes under the window,
+/// and picks go where the changed design has them; one that is gone is let go.
+#[test]
+fn a_window_goes_on_over_a_changed_design() {
+    let mut h = make(json!({}));
+    // In millimetres a plain number stays plain: another unit shows that it is written out.
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    h.app.run("sketch.edit", json!({"sketch":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[20,0],"p1":[30,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    let pick = |index| solidcraft_engine::Sel::Profile { sketch, index };
+    h.app.session.selection = vec![pick(0), pick(1)];
+    h.app.start("solid.extrude");
+    let mut dialog = h.app.dialog.take().unwrap();
+    let crate::dialogs::Kind::Extrude { distance, .. } = &mut dialog.kind else { panic!("extrude") };
+    *distance = "7".into();
+    dialog.write_out_units(&h.app.session.doc);
+    let crate::dialogs::Kind::Extrude { distance, .. } = &dialog.kind else { panic!("extrude") };
+    assert_eq!(distance, "7 in");
+    dialog.follow_picks(|sel| (*sel == pick(1)).then(|| pick(0)));
+    assert_eq!(dialog.inputs[0].items, [pick(0)]);
+}
+
+/// An edit rebuilds one feature. A face picked beside the profile would be an extrude of its own:
+/// the edit is refused, and the feature is not rebuilt with a part of what was picked.
+#[test]
+fn an_edit_whose_picks_make_several_features_is_refused() {
+    let mut h = make(json!({}));
+    h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"corner":[40,0,0],"body_name":"Beside"})).unwrap();
+    h.frames(4);
+    let before = extent(&h);
+    open(&mut h);
+    let mut dialog = h.app.dialog.take().unwrap();
+    assert!(crate::dialogs::apply_commands(&h.app, &dialog).is_ok(), "as it was");
+    let face = solidcraft_engine::Sel::Face { body: "Beside".into(), index: 0, point: cad_values::Vec3::new(42.0, 2.0, 5.0) };
+    dialog.inputs[0].items.push(face);
+    let error = crate::dialogs::apply_commands(&h.app, &dialog).expect_err("two extrudes in an edit");
+    assert!(error.contains("edit changes one feature"), "{error}");
+    h.app.dialog = Some(dialog);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_some(), "the window stays open");
+    assert_eq!(extent(&h), before);
+}
+
 #[test]
 fn new_extrude_keeps_empty_offset_until_profile_plane_is_selected() {
     let mut h = make(json!({}));

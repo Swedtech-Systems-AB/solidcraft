@@ -2346,15 +2346,16 @@ mod tests {
     /// The feature's check gives the same verdict inline and detached (#38599).
     #[test]
     fn a_detached_check_keeps_the_stitchs_verdict_on_a_flat_gap() {
-        use crate::surfaces::{patch_region, stitch_at_requested_tolerance};
+        use crate::surfaces::{patch_region, stitch_sheets};
         use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let requested = solidcraft_kernel_api::op_values::SheetStitch { requested: true, ..Default::default() };
         let rectangle = |lo, hi| {
             let outer = Loop2::polygon(&[Vec2::new(lo, 0.0), Vec2::new(hi, 0.0), Vec2::new(hi, 60.0), Vec2::new(lo, 60.0)]);
             patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap()
         };
         for (gap, tol, joined) in [(0.02, 0.005, false), (0.0001, 0.0, true), (0.02, 0.05, true), (0.02, 0.1, true), (0.001, 0.0, false)] {
             let (a, b) = (rectangle(0.0, 100.0), rectangle(100.0 + gap, 200.0));
-            let (made, deferred) = validating(Validation::EachFeature, || stitch_at_requested_tolerance(&[&a, &b], tol));
+            let (made, deferred) = validating(Validation::EachFeature, || stitch_sheets(&[&a, &b], tol, requested));
             assert!(deferred);
             let sewn = made.unwrap();
             let counts = (sewn.face_count(), sewn.shell_count(), sewn.edge_count(), sewn.open_edge_count().unwrap());
@@ -2385,7 +2386,7 @@ mod tests {
         };
         let (sa, sb) = (square(0.0, 0.0, 20.0, 20.0), square(-20.0, -20.0, -4e-5, 0.0));
         for tol in [0.001, 0.05] {
-            let (made, deferred) = validating(Validation::EachFeature, || stitch_at_requested_tolerance(&[&sa, &sb], tol));
+            let (made, deferred) = validating(Validation::EachFeature, || stitch_sheets(&[&sa, &sb], tol, requested));
             assert!(deferred);
             let sewn = made.unwrap();
             assert_eq!((sewn.face_count(), sewn.shell_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), (2, 1, 8, 8));

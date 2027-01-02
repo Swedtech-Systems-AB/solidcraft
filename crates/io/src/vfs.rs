@@ -2134,6 +2134,12 @@ impl ThreadContext {
         Self { scope: current_scope(), once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()), refusals: refusal_count() }
     }
 
+    /// `f` for another thread, to run there under this thread's rules.
+    pub fn carried<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let context = Self::current();
+        move || context.run(f)
+    }
+
     /// Run `f` under this captured context on the current thread.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
         counting_into(&self.refusals, || {
@@ -2377,6 +2383,15 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             panic!("the pipe was replaced by a regular file (write: {wrote:?})");
         }
+    }
+
+    /// Work handed to another thread reads what its caller may read there, and no more.
+    #[test]
+    fn work_carried_to_another_thread_keeps_its_callers_rules() {
+        let file = super::temp_dir().join("solidcraft-carried-rules.txt").to_string_lossy().into_owned();
+        let ask = |file: String| std::thread::spawn(super::ThreadContext::carried(move || super::check(&file).is_ok())).join().unwrap();
+        assert!(ask(file.clone()), "a caller without rules");
+        assert!(!super::scoped(Some(super::PathScope::default()), || ask(file.clone())), "a caller that may read nothing");
     }
 
     /// A path refused on a worker thread an evaluation or a link read starts counts for the

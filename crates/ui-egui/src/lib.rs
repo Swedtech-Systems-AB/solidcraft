@@ -367,6 +367,7 @@ pub(crate) mod import_report;
 #[cfg(test)]
 mod joint_drive_ahead_tests;
 mod module_host;
+pub use module_host::ToolReceipt;
 mod modules;
 pub mod mouse_gesture;
 #[cfg(test)]
@@ -1815,8 +1816,6 @@ impl SolveApp {
         }
         let mut render_workspace = render_workspace::State::default();
         render_workspace.image_host = image_host;
-        #[cfg(not(target_arch = "wasm32"))]
-        solidcraft_engine::slicer_files::clean_old();
         let tree = browser::TreeState::for_session(session.uid);
         let mut app = SolveApp {
             panel_runtime: None,
@@ -7623,6 +7622,15 @@ impl SolveApp {
     /// starting page, which draws before the app's own frames (#1210).
     pub fn apply_preferences(&mut self, ctx: &egui::Context) {
         prefs::apply(self, ctx);
+        self.apply_look(ctx);
+    }
+
+    /// [`Self::apply_preferences`] for a window inside a program that is not this app, such as a
+    /// server that opens a tool's window: the look, scale and drawing of this window only. The
+    /// program's own limits, network rules, kernel, display quality and profiler stay as the
+    /// program set them, and so does how the session it handed over builds.
+    pub fn apply_window_preferences(&mut self, ctx: &egui::Context) {
+        prefs::apply_to_window(self, ctx);
         self.apply_look(ctx);
     }
 
